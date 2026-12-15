@@ -71,8 +71,9 @@ epd_frame_mode_t epd_frame_mode(void);
 const char *epd_frame_mode_name(epd_frame_mode_t mode);
 
 /*
- * Physical row mapping. The reference repository disagrees with itself here,
- * so it is selectable at runtime.
+ * Physical row mapping. LINEAR preserves the controller's sequential rows.
+ * INTERLEAVE/INTERLEAVE2 apply the A0 half-screen gate order to full-frame
+ * streaming and per-row local writes.
  */
 typedef enum {
     EPD_MAP_LINEAR = 0,
@@ -194,7 +195,11 @@ esp_err_t epd_display(epd_strip_render_fn render, void *ctx);
 typedef bool (*epd_cancel_fn)(void);
 esp_err_t epd_display_cancelable(epd_strip_render_fn render, void *ctx,
                                  epd_cancel_fn cancel);
-/* Two repeated R27 profile-27 acquisitions within a byte-aligned partial window. */
+/*
+ * Two repeated R27 profile-27 acquisitions. LINEAR uses a byte-aligned
+ * partial window; half-screen mappings write each row through a one-row
+ * window and refresh the full controller frame.
+ */
 esp_err_t epd_partial_bw_update(const display_rect_t *visible_rect,
                                 epd_bw_region_row_fn render_row, void *ctx);
 /* Calls render with -1 for factory colours, otherwise with a recipe mask ID. */

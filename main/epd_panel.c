@@ -194,6 +194,36 @@ static int physical_row(int logical)
     }
 }
 
+/* Inverse of physical_row() for mapped frame streaming. */
+static int logical_row_for_physical(int physical)
+{
+    switch (s_rowmap) {
+    case EPD_MAP_INTERLEAVE:
+        if (physical >= 0 && physical <= EPD_HEIGHT - 2 &&
+            (physical & 1) == 0) {
+            return physical / 2;
+        }
+        if (physical >= 1 && physical < EPD_HEIGHT &&
+            (physical & 1) != 0) {
+            return EPD_HEIGHT / 2 + (EPD_HEIGHT - 1 - physical) / 2;
+        }
+        return -1;
+    case EPD_MAP_INTERLEAVE2:
+        if (physical >= 1 && physical < EPD_HEIGHT &&
+            (physical & 1) != 0) {
+            return (physical - 1) / 2;
+        }
+        if (physical >= 0 && physical <= EPD_HEIGHT - 2 &&
+            (physical & 1) == 0) {
+            return EPD_HEIGHT / 2 + (EPD_HEIGHT - 2 - physical) / 2;
+        }
+        return -1;
+    case EPD_MAP_LINEAR:
+    default:
+        return physical >= 0 && physical < EPD_HEIGHT ? physical : -1;
+    }
+}
+
 void epd_set_rowmap(epd_rowmap_t map)
 {
     s_rowmap = map;
@@ -280,10 +310,14 @@ esp_err_t epd_data_stop(bool *data_flag)
 }
 
 /* One padded physical row, produced on demand so no 120 KB buffer is needed. */
-static void strip_phys_line(int r, uint8_t *out, uint8_t padding)
+static void strip_phys_line(int logical, uint8_t *out, uint8_t padding)
 {
     memset(out, padding, EPD_PHYS_BYTES_PER_LINE);
-    memcpy(out + EPD_PHYS_X_OFFSET / 4, s_strip[r], EPD_BYTES_PER_LINE);
+    const int row = logical - s_strip_y0;
+    if (row >= 0 && row < (int)EPD_STRIP_ROWS) {
+        memcpy(out + EPD_PHYS_X_OFFSET / 4, s_strip[row],
+               EPD_BYTES_PER_LINE);
+    }
 }
 
 uint32_t epd_clock_hz(void) { return s_clock_hz; }
@@ -1002,10 +1036,51 @@ static esp_err_t epd_set_visible_window(const display_rect_t *rect)
     return cmd_with_data(CMD_PTL, window, sizeof(window));
 }
 
+static esp_err_t epd_set_visible_row(const display_rect_t *rect, int native_y)
+{
+    const uint16_t x0 =
+        (uint16_t)(EPD_PHYS_WIDTH - EPD_PHYS_X_OFFSET - rect->x - rect->width);
+    const uint16_t x1 = (uint16_t)(x0 + rect->width - 1);
+    const uint16_t physical_y = (uint16_t)physical_row(native_y);
+    const uint8_t window[9] = {
+        x0 >> 8, x0, x1 >> 8, x1,
+        physical_y >> 8, physical_y, physical_y >> 8, physical_y, 1
+    };
+    return cmd_with_data(CMD_PTL, window, sizeof(window));
+}
+
 static esp_err_t epd_update_bw_region(const display_rect_t *rect,
                                       epd_bw_region_row_fn render_row,
                                       void *ctx)
 {
+    if (s_rowmap != EPD_MAP_LINEAR) {
+        uint8_t line[EPD_WIDTH / 4];
+        for (int row = 0; row < rect->height; ++row) {
+            esp_err_t err = render_row(ctx, rect->y + row, line);
+            if (err != ESP_OK) return err;
+            err = epd_set_visible_row(rect, rect->y + row);
+            if (err == ESP_OK) err = write_cmd(CMD_DTM);
+            if (err != ESP_OK) return err;
+
+            err = spi_device_acquire_bus(s_spi, portMAX_DELAY);
+            if (err != ESP_OK) return err;
+            gpio_set_level(PIN_EPD_DC, 1);
+            spi_transaction_t transaction = {
+                .length = (size_t)rect->width / 4u * 8u,
+                .tx_buffer = line,
+            };
+            err = spi_device_polling_transmit(s_spi, &transaction);
+            spi_device_release_bus(s_spi);
+            if (err != ESP_OK) return err;
+        }
+
+        /* A half-screen mapping cannot be represented by one rectangular
+         * PTL window. Refresh the full controller frame after writing the
+         * region, while keeping the region-only RAM update API. */
+        esp_err_t err = epd_set_full_window();
+        return err == ESP_OK ? epd_checked_refresh(18, 8401) : err;
+    }
+
     esp_err_t err = epd_set_visible_window(rect);
     if (err == ESP_OK) err = write_cmd(CMD_DTM);
     if (err != ESP_OK) return err;
@@ -1102,25 +1177,52 @@ static esp_err_t epd_write_strips_padded(epd_strip_render_fn render, void *ctx, 
     gpio_set_level(PIN_EPD_DC, 1);
 
     int py = 0;
-    for (int y0 = 0; y0 < EPD_HEIGHT; y0 += (int)EPD_STRIP_ROWS) {
-        epd_strip_begin(y0);
-        if (render) {
-            err = render(ctx, y0);
+    if (s_rowmap == EPD_MAP_LINEAR) {
+        for (int y0 = 0; y0 < EPD_HEIGHT; y0 += (int)EPD_STRIP_ROWS) {
+            epd_strip_begin(y0);
+            if (render) {
+                err = render(ctx, y0);
+                if (err != ESP_OK) break;
+            }
+            for (int r = 0; r < (int)EPD_STRIP_ROWS; ++r) {
+                strip_phys_line(y0 + r, line, padding);
+                spi_transaction_t t = {
+                    .length = EPD_PHYS_BYTES_PER_LINE * 8,
+                    .tx_buffer = line,
+                    .flags = (py + 1 < EPD_PHYS_HEIGHT) ? SPI_TRANS_CS_KEEP_ACTIVE : 0,
+                };
+                err = spi_device_polling_transmit(s_spi, &t);
+                if (err != ESP_OK) break;
+                ++py;
+                if (py >= EPD_PHYS_HEIGHT) break;
+            }
             if (err != ESP_OK) break;
         }
-        for (int r = 0; r < (int)EPD_STRIP_ROWS; ++r) {
-            strip_phys_line(r, line, padding);
+    } else {
+        for (int physical = 0;
+             err == ESP_OK && physical < EPD_PHYS_HEIGHT; ++physical) {
+            int logical = logical_row_for_physical(physical);
+            if (logical >= 0) {
+                int y0 = logical - logical % (int)EPD_STRIP_ROWS;
+                if (!s_strip_active || s_strip_y0 != y0) {
+                    epd_strip_begin(y0);
+                    if (render) err = render(ctx, y0);
+                }
+                if (err == ESP_OK) {
+                    strip_phys_line(logical, line, padding);
+                }
+            } else {
+                memset(line, padding, EPD_PHYS_BYTES_PER_LINE);
+            }
+            if (err != ESP_OK) break;
             spi_transaction_t t = {
                 .length = EPD_PHYS_BYTES_PER_LINE * 8,
                 .tx_buffer = line,
-                .flags = (py + 1 < EPD_PHYS_HEIGHT) ? SPI_TRANS_CS_KEEP_ACTIVE : 0,
+                .flags = (physical + 1 < EPD_PHYS_HEIGHT) ? SPI_TRANS_CS_KEEP_ACTIVE : 0,
             };
             err = spi_device_polling_transmit(s_spi, &t);
-            if (err != ESP_OK) break;
             ++py;
-            if (py >= EPD_PHYS_HEIGHT) break;
         }
-        if (err != ESP_OK) break;
     }
     /* 补足图像区之后的物理行（552..599）为白色，凑满 600 行控制器帧。 */
     while (err == ESP_OK && py < EPD_PHYS_HEIGHT) {
