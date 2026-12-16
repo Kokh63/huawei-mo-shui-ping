@@ -143,7 +143,13 @@ esp_err_t epd_fb_alloc(void);
 
 /* 条带生命周期：渲染器对每个 16 行条带调用 begin -> 绘制 -> flush。 */
 typedef esp_err_t (*epd_strip_render_fn)(void *ctx, int y0);
-typedef esp_err_t (*epd_bw_region_row_fn)(void *ctx, int native_y, uint8_t *actions);
+typedef enum {
+    EPD_BW_PHASE_WHITE,
+    EPD_BW_PHASE_BLACK,
+} epd_bw_update_phase_t;
+typedef esp_err_t (*epd_bw_region_row_fn)(void *ctx, int native_y,
+                                          epd_bw_update_phase_t phase,
+                                          uint8_t *actions);
 void epd_strip_begin(int y0);
 bool epd_strip_active(void);
 /* Packed native rows for the current callback, each EPD_BYTES_PER_LINE bytes. */
@@ -182,8 +188,8 @@ typedef bool (*epd_cancel_fn)(void);
 esp_err_t epd_display_cancelable(epd_strip_render_fn render, void *ctx,
                                  epd_cancel_fn cancel);
 /*
- * Two repeated R27 profile-27 acquisitions. Interleaved rows inside the
- * physical bounding window but outside the ROI are written as no-op actions.
+ * Clear the ROI to white, then redraw its black pixels using R27 profile 27.
+ * Interleaved rows inside the physical window are written as no-op actions.
  */
 esp_err_t epd_partial_bw_update(const display_rect_t *visible_rect,
                                 epd_bw_region_row_fn render_row, void *ctx);

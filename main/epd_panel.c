@@ -874,7 +874,8 @@ static esp_err_t epd_write_bw_row(const display_rect_t *rect,
 
 static esp_err_t epd_update_bw_region(const display_rect_t *rect,
                                       epd_bw_region_row_fn render_row,
-                                      void *ctx)
+                                      void *ctx,
+                                      epd_bw_update_phase_t phase)
 {
     uint8_t line[EPD_WIDTH / 4];
     const size_t row_bytes = (size_t)rect->width / 4u;
@@ -882,9 +883,8 @@ static esp_err_t epd_update_bw_region(const display_rect_t *rect,
     if (err != ESP_OK) return err;
     for (int row = 0; row < rect->height; ++row) {
         const int native_y = rect->y + row;
-        err = render_row(ctx, native_y, line);
+        err = render_row(ctx, native_y, phase, line);
         if (err != ESP_OK) break;
-        reverse_moink_a0_row(line, row_bytes);
         err = epd_write_bw_row(rect, (uint16_t)physical_row(native_y),
                                line, row_bytes);
         if (err != ESP_OK) break;
@@ -945,8 +945,13 @@ esp_err_t epd_partial_bw_update(const display_rect_t *visible_rect,
     }
 
     err = epd_power_on();
-    for (unsigned pass = 0; pass < 2 && err == ESP_OK; ++pass) {
-        err = epd_update_bw_region(visible_rect, render_row, ctx);
+    if (err == ESP_OK) {
+        err = epd_update_bw_region(visible_rect, render_row, ctx,
+                                   EPD_BW_PHASE_WHITE);
+    }
+    if (err == ESP_OK) {
+        err = epd_update_bw_region(visible_rect, render_row, ctx,
+                                   EPD_BW_PHASE_BLACK);
     }
     err = epd_finish_powered(err);
     if (err != ESP_OK) {

@@ -14,13 +14,13 @@
 static ui_app_state_t current;
 static struct tm clock_history;
 static bool clock_history_valid;
-static uint8_t clock_old_strip[EPD_STRIP_ROWS * EPD_BYTES_PER_LINE];
 typedef struct {
     const manual_canvas_t *canvas;
     display_rect_t logical;
     display_rect_t native;
     struct tm next;
     int cached_strip_y;
+    int cached_phase;
 } clock_row_context_t;
 
 static display_rect_t calendar_clock_rect(const manual_canvas_t *canvas);
@@ -507,32 +507,29 @@ static void draw_clock_target(const manual_canvas_t *canvas,
     }
 }
 
-static esp_err_t clock_action_row(void *ctx, int native_y, uint8_t *actions)
+static esp_err_t clock_action_row(void *ctx, int native_y,
+                                  epd_bw_update_phase_t phase,
+                                  uint8_t *actions)
 {
     clock_row_context_t *clock = ctx;
     const int count = clock->native.width;
     const int strip_y = native_y / (int)EPD_STRIP_ROWS * (int)EPD_STRIP_ROWS;
-    if (clock->cached_strip_y != strip_y) {
-        draw_clock_target(clock->canvas, &clock->logical, strip_y, &clock_history);
-        memcpy(clock_old_strip, epd_strip_pixels(), sizeof(clock_old_strip));
+    if (clock->cached_strip_y != strip_y || clock->cached_phase != phase) {
         draw_clock_target(clock->canvas, &clock->logical, strip_y, &clock->next);
         clock->cached_strip_y = strip_y;
+        clock->cached_phase = phase;
     }
 
     const size_t offset = (size_t)(native_y - strip_y) * EPD_BYTES_PER_LINE + clock->native.x / 4;
-    const uint8_t *old_pixels = clock_old_strip + offset;
     const uint8_t *new_pixels = epd_strip_pixels() + offset;
     for (int group = 0; group < count / 4; ++group) {
-        if (old_pixels[group] == new_pixels[group]) {
-            actions[group] = 0;
-            continue;
-        }
         uint8_t packed = 0;
         for (int pixel = 0; pixel < 4; ++pixel) {
             const int shift = 6 - 2 * pixel;
-            const bool was_black = ((old_pixels[group] >> shift) & 3u) == MANUAL_COLOR_BLACK;
-            const bool is_black = ((new_pixels[group] >> shift) & 3u) == MANUAL_COLOR_BLACK;
-            const uint8_t action = was_black == is_black ? 0u : is_black ? 1u : 2u;
+            const uint8_t color = (new_pixels[group] >> shift) & 3u;
+            const uint8_t action = phase == EPD_BW_PHASE_WHITE
+                ? (color == MANUAL_COLOR_BLACK || color == MANUAL_COLOR_WHITE ? 2u : 0u)
+                : (color == MANUAL_COLOR_BLACK ? 1u : 0u);
             packed |= (uint8_t)(action << shift);
         }
         actions[group] = packed;
@@ -553,7 +550,7 @@ static esp_err_t refresh_clock_region(const manual_canvas_t *canvas, const struc
     native.width = right - left;
     clock_row_context_t context = {
         .canvas = canvas, .logical = logical, .native = native, .next = *next,
-        .cached_strip_y = -1,
+        .cached_strip_y = -1, .cached_phase = -1,
     };
     return epd_partial_bw_update(&native, clock_action_row, &context);
 }
