@@ -829,8 +829,7 @@ static esp_err_t epd_set_visible_window(const display_rect_t *rect)
         rect->x > EPD_WIDTH - rect->width || rect->y > EPD_HEIGHT - rect->height) {
         return ESP_ERR_INVALID_ARG;
     }
-    const uint16_t x0 =
-        (uint16_t)(EPD_WIDTH - rect->x - rect->width);
+    const uint16_t x0 = (uint16_t)rect->x;
     const uint16_t x1 = (uint16_t)(x0 + rect->width - 1);
     uint16_t y0, y1;
     epd_visible_physical_y_bounds(rect, &y0, &y1);
@@ -843,8 +842,7 @@ static esp_err_t epd_set_visible_window(const display_rect_t *rect)
 static esp_err_t epd_set_visible_physical_row(const display_rect_t *rect,
                                               uint16_t physical_y)
 {
-    const uint16_t x0 =
-        (uint16_t)(EPD_WIDTH - rect->x - rect->width);
+    const uint16_t x0 = (uint16_t)rect->x;
     const uint16_t x1 = (uint16_t)(x0 + rect->width - 1);
     const uint8_t window[9] = {
         x0 >> 8, x0, x1 >> 8, x1,
@@ -885,6 +883,7 @@ static esp_err_t epd_update_bw_region(const display_rect_t *rect,
         const int native_y = rect->y + row;
         err = render_row(ctx, native_y, phase, line);
         if (err != ESP_OK) break;
+        reverse_moink_a0_row(line, row_bytes);
         err = epd_write_bw_row(rect, (uint16_t)physical_row(native_y),
                                line, row_bytes);
         if (err != ESP_OK) break;

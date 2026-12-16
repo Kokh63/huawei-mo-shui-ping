@@ -16,7 +16,9 @@ static struct tm clock_history;
 static bool clock_history_valid;
 typedef struct {
     const manual_canvas_t *canvas;
-    display_rect_t logical;
+    display_rect_t layout;
+    display_rect_t clip;
+    display_rect_t content;
     display_rect_t native;
     struct tm next;
     int cached_strip_y;
@@ -493,17 +495,18 @@ static display_rect_t calendar_clock_rect(const manual_canvas_t *canvas)
 }
 
 static void draw_clock_target(const manual_canvas_t *canvas,
-                              const display_rect_t *rect,
+                              const display_rect_t *layout,
+                              const display_rect_t *clip,
                               int strip_y, const struct tm *time)
 {
     epd_strip_begin(strip_y);
     manual_canvas_t clipped = *canvas;
     manual_canvas_clip_rows(&clipped, strip_y, EPD_STRIP_ROWS);
-    manual_canvas_clip_rect(&clipped, rect->x, rect->y, rect->width, rect->height);
+    manual_canvas_clip_rect(&clipped, clip->x, clip->y, clip->width, clip->height);
     if (current.mode == UI_MODE_CLOCK) {
-        draw_clock_page_time(&clipped, rect, time, true);
+        draw_clock_page_time(&clipped, layout, time, true);
     } else {
-        draw_clock(&clipped, rect->x, rect->y, time, current.clock_seconds, true);
+        draw_clock(&clipped, layout->x, layout->y, time, current.clock_seconds, true);
     }
 }
 
@@ -515,7 +518,8 @@ static esp_err_t clock_action_row(void *ctx, int native_y,
     const int count = clock->native.width;
     const int strip_y = native_y / (int)EPD_STRIP_ROWS * (int)EPD_STRIP_ROWS;
     if (clock->cached_strip_y != strip_y || clock->cached_phase != phase) {
-        draw_clock_target(clock->canvas, &clock->logical, strip_y, &clock->next);
+        draw_clock_target(clock->canvas, &clock->layout, &clock->clip,
+                          strip_y, &clock->next);
         clock->cached_strip_y = strip_y;
         clock->cached_phase = phase;
     }
@@ -527,9 +531,18 @@ static esp_err_t clock_action_row(void *ctx, int native_y,
         for (int pixel = 0; pixel < 4; ++pixel) {
             const int shift = 6 - 2 * pixel;
             const uint8_t color = (new_pixels[group] >> shift) & 3u;
-            const uint8_t action = phase == EPD_BW_PHASE_WHITE
-                ? (color == MANUAL_COLOR_BLACK || color == MANUAL_COLOR_WHITE ? 2u : 0u)
-                : (color == MANUAL_COLOR_BLACK ? 1u : 0u);
+            const int native_x = clock->native.x + group * 4 + pixel;
+            const bool inside_digit =
+                native_x >= clock->content.x &&
+                native_x < clock->content.x + clock->content.width &&
+                native_y >= clock->content.y &&
+                native_y < clock->content.y + clock->content.height;
+            uint8_t action = 0;
+            if (inside_digit) {
+                action = phase == EPD_BW_PHASE_WHITE
+                    ? (color == MANUAL_COLOR_BLACK || color == MANUAL_COLOR_WHITE ? 2u : 0u)
+                    : (color == MANUAL_COLOR_BLACK ? 1u : 0u);
+            }
             packed |= (uint8_t)(action << shift);
         }
         actions[group] = packed;
@@ -537,22 +550,98 @@ static esp_err_t clock_action_row(void *ctx, int native_y,
     return ESP_OK;
 }
 
+static void clock_digits(const struct tm *time, bool seconds, uint8_t digits[6])
+{
+    digits[0] = (uint8_t)(time->tm_hour / 10);
+    digits[1] = (uint8_t)(time->tm_hour % 10);
+    digits[2] = (uint8_t)(time->tm_min / 10);
+    digits[3] = (uint8_t)(time->tm_min % 10);
+    digits[4] = seconds ? (uint8_t)(time->tm_sec / 10) : 0;
+    digits[5] = seconds ? (uint8_t)(time->tm_sec % 10) : 0;
+}
+
 static esp_err_t refresh_clock_region(const manual_canvas_t *canvas, const struct tm *next)
 {
-    const display_rect_t logical = current.mode == UI_MODE_CLOCK
+    const bool clock_page = current.mode == UI_MODE_CLOCK;
+    const bool seconds = !clock_page && current.clock_seconds;
+    const display_rect_t layout = clock_page
         ? clock_page_rect(canvas) : calendar_clock_rect(canvas);
-    display_rect_t native;
-    if (!display_rotation_map_rect(canvas->rotation, DISPLAY_EPD_WIDTH, DISPLAY_EPD_HEIGHT,
-                                   &logical, &native)) return ESP_ERR_INVALID_ARG;
-    const int32_t left = native.x & ~3;
-    const int32_t right = (native.x + native.width + 3) & ~3;
-    native.x = left;
-    native.width = right - left;
-    clock_row_context_t context = {
-        .canvas = canvas, .logical = logical, .native = native, .next = *next,
-        .cached_strip_y = -1, .cached_phase = -1,
-    };
-    return epd_partial_bw_update(&native, clock_action_row, &context);
+    uint8_t old_digits[6], new_digits[6];
+    clock_digits(&clock_history, seconds, old_digits);
+    clock_digits(next, seconds, new_digits);
+
+    int32_t digit_x[6];
+    int32_t digit_y[6];
+    int digit_width[6];
+    int digit_height[6];
+    int digit_count;
+    if (clock_page) {
+        const int height = layout.height;
+        const int advance = manual_canvas_digit_advance(height);
+        const int colon_width = height / 3;
+        const int width = advance - height / 14;
+        digit_x[0] = layout.x;
+        digit_x[1] = layout.x + advance;
+        digit_x[2] = layout.x + 2 * advance + colon_width;
+        digit_x[3] = layout.x + 3 * advance + colon_width;
+        for (int i = 0; i < 4; ++i) {
+            digit_y[i] = layout.y;
+            digit_width[i] = width;
+            digit_height[i] = height;
+        }
+        digit_count = 4;
+    } else {
+        const int height = 25;
+        const int advance = manual_canvas_digit_advance(height);
+        const int width = advance - height / 14;
+        digit_x[0] = layout.x;
+        digit_x[1] = layout.x + advance;
+        digit_x[2] = layout.x + 2 * advance + 8;
+        digit_x[3] = layout.x + 3 * advance + 8;
+        for (int i = 0; i < 4; ++i) {
+            digit_y[i] = layout.y + 2;
+            digit_width[i] = width;
+            digit_height[i] = height;
+        }
+        digit_count = 4;
+        if (seconds) {
+            const int seconds_height = 15;
+            const int seconds_advance = manual_canvas_digit_advance(seconds_height);
+            const int seconds_width = seconds_advance - seconds_height / 14;
+            const int seconds_x = layout.x + 4 * advance + 15;
+            digit_x[4] = seconds_x;
+            digit_x[5] = seconds_x + seconds_advance;
+            digit_y[4] = digit_y[5] = layout.y + 12;
+            digit_width[4] = digit_width[5] = seconds_width;
+            digit_height[4] = digit_height[5] = seconds_height;
+            digit_count = 6;
+        }
+    }
+
+    for (int digit = 0; digit < digit_count; ++digit) {
+        if (old_digits[digit] == new_digits[digit]) continue;
+        const display_rect_t clip = {
+            digit_x[digit], digit_y[digit], digit_width[digit], digit_height[digit]
+        };
+        display_rect_t content;
+        if (!display_rotation_map_rect(canvas->rotation, DISPLAY_EPD_WIDTH,
+                                       DISPLAY_EPD_HEIGHT, &clip, &content)) {
+            return ESP_ERR_INVALID_ARG;
+        }
+        display_rect_t native = content;
+        const int32_t left = native.x & ~3;
+        const int32_t right = (native.x + native.width + 3) & ~3;
+        native.x = left;
+        native.width = right - left;
+        clock_row_context_t context = {
+            .canvas = canvas, .layout = layout, .clip = clip, .content = content,
+            .native = native, .next = *next, .cached_strip_y = -1,
+            .cached_phase = -1,
+        };
+        const esp_err_t err = epd_partial_bw_update(&native, clock_action_row, &context);
+        if (err != ESP_OK) return err;
+    }
+    return ESP_OK;
 }
 
 static esp_err_t ui_draw_strip(void *ctx, int y0)
