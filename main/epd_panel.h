@@ -182,8 +182,8 @@ typedef bool (*epd_cancel_fn)(void);
 esp_err_t epd_display_cancelable(epd_strip_render_fn render, void *ctx,
                                  epd_cancel_fn cancel);
 /*
- * Two repeated R27 profile-27 acquisitions. Rows are written through
- * one-row windows; the mapped ROI is refreshed using its physical bounds.
+ * Two repeated R27 profile-27 acquisitions. Interleaved rows inside the
+ * physical bounding window but outside the ROI are written as no-op actions.
  */
 esp_err_t epd_partial_bw_update(const display_rect_t *visible_rect,
                                 epd_bw_region_row_fn render_row, void *ctx);

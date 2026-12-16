@@ -163,6 +163,24 @@ static int physical_row(int logical)
     }
 }
 
+static int logical_row_for_physical(int physical)
+{
+    if (physical < 0 || physical >= EPD_HEIGHT) return -1;
+    switch (s_rowmap) {
+    case EPD_MAP_INTERLEAVE:
+        return (physical & 1)
+            ? (physical - 1) / 2
+            : EPD_HEIGHT - 1 - physical / 2;
+    case EPD_MAP_INTERLEAVE2:
+        return (physical & 1)
+            ? EPD_HEIGHT - 1 - (physical - 1) / 2
+            : physical / 2;
+    case EPD_MAP_LINEAR:
+    default:
+        return physical;
+    }
+}
+
 void epd_set_rowmap(epd_rowmap_t map)
 {
     s_rowmap = map;
@@ -792,6 +810,18 @@ static esp_err_t epd_checked_refresh(unsigned scans, unsigned period_us)
     return ESP_OK;
 }
 
+static void epd_visible_physical_y_bounds(const display_rect_t *rect,
+                                          uint16_t *y0, uint16_t *y1)
+{
+    *y0 = (uint16_t)physical_row(rect->y);
+    *y1 = *y0;
+    for (int row = 1; row < rect->height; ++row) {
+        const uint16_t py = (uint16_t)physical_row(rect->y + row);
+        if (py < *y0) *y0 = py;
+        if (py > *y1) *y1 = py;
+    }
+}
+
 static esp_err_t epd_set_visible_window(const display_rect_t *rect)
 {
     if (!rect || rect->x < 0 || rect->y < 0 || rect->width <= 0 ||
@@ -802,25 +832,20 @@ static esp_err_t epd_set_visible_window(const display_rect_t *rect)
     const uint16_t x0 =
         (uint16_t)(EPD_WIDTH - rect->x - rect->width);
     const uint16_t x1 = (uint16_t)(x0 + rect->width - 1);
-    uint16_t y0 = (uint16_t)physical_row(rect->y);
-    uint16_t y1 = y0;
-    for (int row = 1; row < rect->height; ++row) {
-        const uint16_t py = (uint16_t)physical_row(rect->y + row);
-        if (py < y0) y0 = py;
-        if (py > y1) y1 = py;
-    }
+    uint16_t y0, y1;
+    epd_visible_physical_y_bounds(rect, &y0, &y1);
     const uint8_t window[9] = {
         x0 >> 8, x0, x1 >> 8, x1, y0 >> 8, y0, y1 >> 8, y1, 1
     };
     return cmd_with_data(CMD_PTL, window, sizeof(window));
 }
 
-static esp_err_t epd_set_visible_row(const display_rect_t *rect, int native_y)
+static esp_err_t epd_set_visible_physical_row(const display_rect_t *rect,
+                                              uint16_t physical_y)
 {
     const uint16_t x0 =
         (uint16_t)(EPD_WIDTH - rect->x - rect->width);
     const uint16_t x1 = (uint16_t)(x0 + rect->width - 1);
-    const uint16_t physical_y = (uint16_t)physical_row(native_y);
     const uint8_t window[9] = {
         x0 >> 8, x0, x1 >> 8, x1,
         physical_y >> 8, physical_y, physical_y >> 8, physical_y, 1
@@ -828,31 +853,56 @@ static esp_err_t epd_set_visible_row(const display_rect_t *rect, int native_y)
     return cmd_with_data(CMD_PTL, window, sizeof(window));
 }
 
+static esp_err_t epd_write_bw_row(const display_rect_t *rect,
+                                  uint16_t physical_y, uint8_t *line,
+                                  size_t row_bytes)
+{
+    esp_err_t err = epd_set_visible_physical_row(rect, physical_y);
+    if (err == ESP_OK) err = write_cmd(CMD_DTM);
+    if (err != ESP_OK) return err;
+
+    gpio_set_level(PIN_EPD_DC, 1);
+    gpio_set_level(PIN_EPD_CS, 0);
+    spi_transaction_t transaction = {
+        .length = row_bytes * 8u,
+        .tx_buffer = line,
+    };
+    err = spi_device_polling_transmit(s_spi, &transaction);
+    gpio_set_level(PIN_EPD_CS, 1);
+    return err;
+}
+
 static esp_err_t epd_update_bw_region(const display_rect_t *rect,
                                       epd_bw_region_row_fn render_row,
                                       void *ctx)
 {
     uint8_t line[EPD_WIDTH / 4];
+    const size_t row_bytes = (size_t)rect->width / 4u;
     esp_err_t err = spi_device_acquire_bus(s_spi, portMAX_DELAY);
     if (err != ESP_OK) return err;
     for (int row = 0; row < rect->height; ++row) {
-        err = render_row(ctx, rect->y + row, line);
+        const int native_y = rect->y + row;
+        err = render_row(ctx, native_y, line);
         if (err != ESP_OK) break;
-        /* Row windows use the controller's reversed byte/pixel order too. */
-        reverse_moink_a0_row(line, (size_t)rect->width / 4u);
-        err = epd_set_visible_row(rect, rect->y + row);
-        if (err == ESP_OK) err = write_cmd(CMD_DTM);
+        reverse_moink_a0_row(line, row_bytes);
+        err = epd_write_bw_row(rect, (uint16_t)physical_row(native_y),
+                               line, row_bytes);
         if (err != ESP_OK) break;
+    }
+    uint16_t y0, y1;
+    epd_visible_physical_y_bounds(rect, &y0, &y1);
+    for (int physical_y = y0; err == ESP_OK && physical_y <= y1; ++physical_y) {
+        const int logical_y = logical_row_for_physical(physical_y);
+        if (logical_y < 0) {
+            err = ESP_ERR_INVALID_STATE;
+            break;
+        }
+        if (logical_y >= rect->y && logical_y < rect->y + rect->height) continue;
 
-        gpio_set_level(PIN_EPD_DC, 1);
-        gpio_set_level(PIN_EPD_CS, 0);
-        spi_transaction_t transaction = {
-            .length = (size_t)rect->width / 4u * 8u,
-            .tx_buffer = line,
-        };
-        err = spi_device_polling_transmit(s_spi, &transaction);
-        gpio_set_level(PIN_EPD_CS, 1);
-        if (err != ESP_OK) break;
+        /* Interleaving leaves rows inside the rectangular PTL window. Clear
+         * their action RAM to no-op so stale actions cannot affect other UI. */
+        memset(line, 0, row_bytes);
+        err = epd_write_bw_row(rect, (uint16_t)physical_y, line, row_bytes);
     }
     spi_device_release_bus(s_spi);
     if (err != ESP_OK) return err;

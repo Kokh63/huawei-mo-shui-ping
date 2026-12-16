@@ -451,7 +451,6 @@ static esp_err_t draw_photo_strip(photo_store_reader_t *photo, int y0)
         draw_r39_strip(photo, y0, -1) :
         photo_store_read_reader(photo, (size_t)y0 * EPD_BYTES_PER_LINE,
                                 epd_strip_pixels(), (size_t)rows * EPD_BYTES_PER_LINE);
-    if (y0 + rows == EPD_HEIGHT) photo_store_close_reader(photo);
     return err;
 }
 
