@@ -1,5 +1,6 @@
 /*
- * Low level JD79665 4-colour panel driver plus a 2bpp framebuffer.
+ * MoInk A0 4-colour panel driver adapted to the application's 2bpp strip
+ * framebuffer and local black/white refresh API.
  */
 #ifndef EPD_PANEL_H
 #define EPD_PANEL_H
@@ -40,23 +41,19 @@ typedef struct {
     int         busy_timeouts;     /* BUSY waits that hit the timeout */
     int         frame_count;       /* frames pushed into panel RAM */
     uint64_t    bytes_sent;        /* pixel bytes clocked out of the SPI bus */
-    int         last_data_flag;    /* Data_flag from the last DSP command */
-    int         last_dsp_value;    /* raw byte read back by DSP */
+    int         last_data_flag;    /* legacy DSP diagnostic; unused by MoInk A0 */
+    int         last_dsp_value;    /* legacy DSP diagnostic; unused by MoInk A0 */
 } epd_diag_t;
 
-/* How pixel bytes are framed on the wire. The reference driver asserts CS for
- * every byte; streaming under a single CS assertion is much faster but must be
- * proven on this panel. */
+/* Legacy transfer modes retained for console/API compatibility. */
 typedef enum {
-    EPD_XFER_CHUNK = 0,   /* 8 KiB per CS assertion, fastest */
-    EPD_XFER_LINE,        /* one CS assertion per 192 byte line */
-    EPD_XFER_BYTE,        /* one CS assertion per byte, as the reference does */
-    EPD_XFER_CONTINUOUS,  /* CS held low across payload transactions */
+    EPD_XFER_CHUNK = 0,   /* legacy option; ignored by the A0 driver */
+    EPD_XFER_LINE,        /* legacy option; ignored by the A0 driver */
+    EPD_XFER_BYTE,        /* legacy option; ignored by the A0 driver */
+    EPD_XFER_CONTINUOUS,  /* legacy option; ignored by the A0 driver */
 } epd_xfer_mode_t;
 
-/* How a whole frame reaches panel RAM. The reference drivers disagree: the
- * BLE demo streams one big block, the production jd79665 driver re-programs
- * the RAM window for every single display line. */
+/* Legacy frame modes retained for console/API compatibility. */
 typedef enum {
     EPD_FRAME_SWEEP = 0,  /* stream the whole frame after one window setup */
     EPD_FRAME_PER_LINE,   /* set a one-row window, then that row's 192 bytes */
@@ -85,41 +82,30 @@ void epd_set_rowmap(epd_rowmap_t map);
 epd_rowmap_t epd_rowmap(void);
 const char *epd_rowmap_name(epd_rowmap_t map);
 
-/*
- * The controller requires an 800x600x2bit transfer frame. In physical mode
- * the 768x552 image is placed at (32,0) and the remainder is packed white.
- */
+/* Compatibility flag; the MoInk A0 path always transfers 768x552 without padding. */
 void epd_set_physical_frame(bool enabled);
 bool epd_physical_frame(void);
 
-/* Send R11H (DSP) after the data and return the controller's Data_flag:
- * true means it received a complete frame. */
+/* Legacy compatibility API; MoInk A0 does not support R11H/DSP. */
 esp_err_t epd_data_stop(bool *data_flag);
 
-/* Whether R11H is sent before each refresh. */
+/* Legacy compatibility API; data-stop is always disabled. */
 void epd_set_data_stop(bool enabled);
 bool epd_data_stop_enabled(void);
 
-/*
- * PSR scan direction. The reference driver uses SHL=1 UD=1; clearing both
- * rotates the output 180 degrees. Requires a re-init to take effect.
- */
+/* MoInk A0 default PSR direction is 0x0B; changes take effect after re-init. */
 void epd_set_psr_normal(bool normal);
 bool epd_psr_normal(void);
 
-/* Row-major (reference drivers) versus column-major (per-panel sketch). */
+/* Legacy compatibility API; MoInk A0 always sends rows. */
 void epd_set_column_major(bool enabled);
 bool epd_column_major(void);
 
-/* Two init tables exist for this panel; variant B is PSR1 + 0x61 only. */
+/* Compatibility API; MoInk A0 supports one initialization sequence. */
 void epd_set_init_variant(bool variant);
 bool epd_init_variant(void);
 
-/*
- * Write the frame the way the dedicated SE0398NZ07A0 driver does: one display
- * line at a time with the logical lines interleaved onto alternating physical
- * gate lines.
- */
+/* Legacy compatibility flag; the MoInk A0 driver always uses its row map. */
 void epd_set_interleaved(bool enabled);
 bool epd_interleaved(void);
 
@@ -135,7 +121,7 @@ uint32_t epd_clock_hz(void);
 void epd_set_x_offset(int offset);
 int epd_x_offset(void);
 
-/* Whether a full-panel 0x83 window is programmed before each full-frame write. */
+/* Compatibility switch; the A0 implementation always programs each row window. */
 void epd_set_partial_window_mode(bool enabled);
 bool epd_partial_window_mode(void);
 
@@ -176,10 +162,10 @@ void epd_fb_rect_fill_frame(int x, int y, int w, int h, uint8_t color, int thick
 void epd_fb_char(int x, int y, char c, uint8_t color, int scale);
 
 /* ---------------------------------------------------------------- update --- */
-/* Push one display line; used by the line-by-line transfer mode. */
+/* Push one display line through a one-row MoInk A0 window. */
 esp_err_t epd_write_line(int y, const uint8_t *line192);
 
-/* POWER_ON -> (data already in RAM) -> DISPLAY_REFRESH -> POWER_OFF. */
+/* Refresh data already written to the panel RAM, optionally powering it off. */
 esp_err_t epd_refresh(bool then_power_off);
 esp_err_t epd_power_on(void);
 esp_err_t epd_power_off(void);
@@ -196,9 +182,8 @@ typedef bool (*epd_cancel_fn)(void);
 esp_err_t epd_display_cancelable(epd_strip_render_fn render, void *ctx,
                                  epd_cancel_fn cancel);
 /*
- * Two repeated R27 profile-27 acquisitions. LINEAR uses a byte-aligned
- * partial window; half-screen mappings write each row through a one-row
- * window and refresh the full controller frame.
+ * Two repeated R27 profile-27 acquisitions. Rows are written through
+ * one-row windows; the mapped ROI is refreshed using its physical bounds.
  */
 esp_err_t epd_partial_bw_update(const display_rect_t *visible_rect,
                                 epd_bw_region_row_fn render_row, void *ctx);

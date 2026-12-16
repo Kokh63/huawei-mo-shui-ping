@@ -92,7 +92,7 @@ static void draw_info(void *arg)
 
     /* Title strip. */
     epd_fb_rect_fill(0, 400, EPD_WIDTH, 40, EPD_COLOR_WHITE);
-    label(8, 408, "ESP32-C3 JD79665 768X552 4COLOR", EPD_COLOR_BLACK, 3);
+    label(8, 408, "ESP32-C3 MOINK A0 768X552 4COLOR", EPD_COLOR_BLACK, 3);
 
     /* Grid: 48 px minor, 192 px major, drawn so misalignment is measurable. */
     for (int x = 0; x < EPD_WIDTH; x += 48) {
@@ -510,21 +510,18 @@ void test_report(void)
     ESP_LOGI(TAG, "framebuffer     : %d bytes logical %dx%d; wire frame %d bytes %dx%d",
              EPD_FRAME_BYTES, EPD_WIDTH, EPD_HEIGHT,
              EPD_PHYS_FRAME_BYTES, EPD_PHYS_WIDTH, EPD_PHYS_HEIGHT);
-    ESP_LOGI(TAG, "data framing    : %s", epd_xfer_mode_name(epd_xfer_mode()));
-    ESP_LOGI(TAG, "frame strategy  : %s",
-             epd_frame_mode_name(epd_frame_mode()));
+    ESP_LOGI(TAG, "data framing    : MoInk A0 row transfer");
+    ESP_LOGI(TAG, "frame strategy  : one 0x83 window per row");
     ESP_LOGI(TAG, "row mapping     : %s", epd_rowmap_name(epd_rowmap()));
     ESP_LOGI(TAG, "wire layout     : %s",
              epd_column_major() ? "column-major" : "row-major");
-    ESP_LOGI(TAG, "init table      : %s",
-             epd_init_variant() ? "B (minimal)" : "A (reference)");
+    ESP_LOGI(TAG, "init table      : MoInk A0 (PSR/TRES)");
     ESP_LOGI(TAG, "PSR direction   : %s",
              epd_psr_normal() ? "SHL=1 UD=1" : "SHL=0 UD=0");
     ESP_LOGI(TAG, "SPI clock       : %" PRIu32 " Hz", epd_clock_hz());
     ESP_LOGI(TAG, "frame x offset  : %d px", epd_x_offset());
-    ESP_LOGI(TAG, "physical frame  : %s",
-             epd_physical_frame() ? "800x600 padded" : "768x552 tight");
-    ESP_LOGI(TAG, "R11H data stop  : %s", epd_data_stop_enabled() ? "on" : "off");
+    ESP_LOGI(TAG, "physical frame  : MoInk A0 768x552 (no padding)");
+    ESP_LOGI(TAG, "R11H data stop  : unsupported by MoInk A0 driver");
     ESP_LOGI(TAG, "last Data_flag  : %d (raw 0x%02x)", d->last_data_flag,
              d->last_dsp_value);
     ESP_LOGI(TAG, "0x83 window     : %s",
@@ -622,7 +619,7 @@ bool test_console_command(const char *cmd, size_t len)
             ESP_LOGI(TAG, "bit-order reversal diagnostic removed in strip mode");
             return true;
         case 'n':
-            /* Switch init table and re-program the registers. */
+            /* The MoInk A0 driver supports one init sequence. */
             epd_set_init_variant(!epd_init_variant());
             epd_init();
             return true;

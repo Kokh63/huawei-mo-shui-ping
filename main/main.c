@@ -173,7 +173,7 @@ static void banner(void)
     esp_flash_get_size(NULL, &flash_size);
 
     ESP_LOGI(TAG, "==================================================");
-    ESP_LOGI(TAG, " 3.98in 4-colour e-paper bring-up (JD79665)");
+    ESP_LOGI(TAG, " 3.98in 4-colour e-paper (MoInk A0 driver)");
     ESP_LOGI(TAG, " chip    : ESP32-C3 rev %d, %d core(s)", chip.revision, chip.cores);
     ESP_LOGI(TAG, " flash   : %" PRIu32 " MB", flash_size / (1024 * 1024));
     ESP_LOGI(TAG, " panel   : controller %dx%d, image %dx%d, 4 colours, 2bpp",
@@ -181,8 +181,7 @@ static void banner(void)
     ESP_LOGI(TAG, " pins    : DIN=IO%d SCK=IO%d CS=IO%d DC=IO%d RST=IO%d BUSY=IO%d",
              PIN_EPD_DIN, PIN_EPD_SCK, PIN_EPD_CS, PIN_EPD_DC, PIN_EPD_RST,
              PIN_EPD_BUSY);
-    ESP_LOGI(TAG, " ref     : github.com/krstc/openepaperlinkforCN "
-                  "(EPD_3in98g / JD79665)");
+    ESP_LOGI(TAG, " ref     : MoInk A0 row-window driver");
     ESP_LOGI(TAG, "==================================================");
 }
 
@@ -385,14 +384,13 @@ void app_main(void)
 
     /* Keep the low-level diagnostic controls available, but do not run any
      * panel self-test automatically at boot. */
-    epd_set_frame_mode(EPD_FRAME_SWEEP);
+    epd_set_frame_mode(EPD_FRAME_PER_LINE);
     epd_set_rowmap(EPD_MAP_INTERLEAVE);
     epd_set_column_major(false);
     epd_set_init_variant(false);
     epd_set_x_offset(0);
     epd_set_partial_window_mode(true);
-    epd_set_data_stop(true);
-    epd_set_xfer_mode(EPD_XFER_CHUNK);
+    epd_set_xfer_mode(EPD_XFER_LINE);
     epd_set_physical_frame(true);
 
     ui_app_init();

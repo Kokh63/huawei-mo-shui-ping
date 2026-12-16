@@ -1,12 +1,5 @@
 /*
- * JD79665 4-colour e-paper driver for ESP32-C3 (ESP-IDF).
- *
- * Register table, timings and 2bpp packing follow
- * https://github.com/krstc/openepaperlinkforCN:
- *   refdoc/BLE_EPD_DISPLAY/EPD_3in98g.cpp        (init table + 768x552 geometry)
- *   refdoc/BLE_EPD_DISPLAY/EPD.cpp               (write-to-RAM / fillscreen)
- *   tag_fw/src/epd_driver/jd79665.cpp            (production driver for the
- *                                                 same controller family)
+ * MoInk A0 4-colour e-paper driver adapted to the ESP-IDF strip API.
  *
  * SPDX-License-Identifier: Unlicense OR CC0-1.0
  */
@@ -27,7 +20,7 @@ static const char *TAG = "epd";
 static void stage_fail(epd_stage_t stage, esp_err_t err, const char *what);
 esp_err_t epd_write_line(int y, const uint8_t *line192);
 
-/* JD79665 command set, named as in the reference driver. */
+/* Commands used by the MoInk A0 driver and retained waveform helpers. */
 #define CMD_PSR        0x00u /* panel setting            */
 #define CMD_PWR        0x01u /* power setting            */
 #define CMD_POF        0x02u /* power off                */
@@ -35,7 +28,6 @@ esp_err_t epd_write_line(int y, const uint8_t *line192);
 #define CMD_BTST       0x06u /* booster soft start       */
 #define CMD_DSLP       0x07u /* deep sleep               */
 #define CMD_DTM        0x10u /* data start transmission  */
-#define CMD_DSP        0x11u /* data stop: reports Data_flag */
 #define CMD_DRF        0x12u /* display refresh          */
 #define CMD_LUT        0x20u /* update driving waveform  */
 #define CMD_PLL        0x30u /* PLL control              */
@@ -48,13 +40,7 @@ esp_err_t epd_write_line(int y, const uint8_t *line192);
 #define CMD_CCSET      0xE3u /* cascade setting          */
 #define CMD_TSSET      0x84u /* temperature sensor        */
 
-/* How pixel data is framed on the wire.
- *
- * The reference driver toggles CS once per byte (EPD::WriteDATA does
- * digitalWrite(CS,LOW); transfer; digitalWrite(CS,HIGH)). Our first attempt
- * streamed 8 KiB chunks under one CS assertion and left a stale band on the
- * panel, so CS framing is the prime suspect and must be testable.
- * epd_xfer_mode_t is declared in epd_panel.h. */
+/* Legacy console controls; MoInk A0 always sends one row per window. */
 static const char *XFER_NAMES[] = {"chunk(8K)", "line(192B)", "byte(1B)",
                                    "continuous"};
 
@@ -68,51 +54,32 @@ static int s_strip_y0;             /* current active strip's first row (native y
 static bool s_strip_active;
 static epd_diag_t s_diag;
 static bool s_clock_profile_loaded;
-static bool s_custom_registers;
 static uint8_t s_custom_lut[CLOCK_WAVEFORM_BYTES];
 
-static inline uint8_t *strip_row_ptr(int r)
-{
-    return (r >= 0 && r < (int)EPD_STRIP_ROWS) ? s_strip[r] : NULL;
-}
-
-static epd_xfer_mode_t s_xfer = EPD_XFER_CHUNK;
-/* Streamed full-frame writes are the path under test; EPD_FRAME_PER_LINE and
- * epd_write_line() remain available as the reference driver's alternative. */
-static epd_frame_mode_t s_frame_mode = EPD_FRAME_SWEEP;
+static epd_xfer_mode_t s_xfer = EPD_XFER_LINE;
+/* Compatibility selector; A0 always uses one-row windows. */
+static epd_frame_mode_t s_frame_mode = EPD_FRAME_PER_LINE;
 static uint32_t s_clock_hz = EPD_SPI_HZ;
 static int s_x_offset = 0;
-/* PSR1 as written by the reference driver. Clearing SHL and UD rotates the
- * output 180 degrees, which is what the calibration photo shows we need. */
+/* MoInk A0 default PSR value is 0x0B. */
 static bool s_psr_normal = true;
-/* false = full reference table (EPD_3in98g / jd79665),
- * true  = minimal table (EPD_3IN98G_Init: PSR1 + 0x61 only).
- * The minimal table leaves this panel refreshing to plain white because the
- * power/booster registers are never programmed, so the full table is the
- * power-on default and the switch exists only for a live console comparison. */
-static bool s_init_variant = false;
-
 void epd_set_init_variant(bool variant)
 {
-    s_init_variant = variant;
-    ESP_LOGW(TAG, "init table: %s", variant ? "B (minimal)" : "A (reference)");
+    if (variant) {
+        ESP_LOGW(TAG, "MoInk A0 has one supported initialization sequence; variant ignored");
+    }
 }
 
-bool epd_init_variant(void) { return s_init_variant; }
-/* Scratch line used when the frame has to be shifted before transmission. */
-static uint8_t s_line_buf[EPD_BYTES_PER_LINE];
-
+bool epd_init_variant(void) { return false; }
 static const char *FRAME_NAMES[] = {"sweep", "per-line"};
 
-/* Experiment switch: the reference drivers never program the partial window
- * before a full-frame write, they rely on whatever the power-on default is.
- * Setting this false reproduces that exactly. */
+/* Compatibility switch; MoInk A0 always programs a row window. */
 static bool s_use_partial_window = true;
 
 void epd_set_partial_window_mode(bool enabled)
 {
-    s_use_partial_window = enabled;
-    ESP_LOGW(TAG, "partial window (0x83) before full-frame write: %s",
+    s_use_partial_window = true;
+    ESP_LOGW(TAG, "MoInk A0 always programs a 0x83 one-row window (requested %s)",
              enabled ? "ON" : "OFF");
 }
 
@@ -121,7 +88,8 @@ bool epd_partial_window_mode(void) { return s_use_partial_window; }
 void epd_set_xfer_mode(epd_xfer_mode_t mode)
 {
     s_xfer = mode;
-    ESP_LOGW(TAG, "data framing: %s", XFER_NAMES[mode]);
+    ESP_LOGW(TAG, "A0 row data framing is fixed; compatibility mode=%s",
+             XFER_NAMES[mode]);
 }
 
 epd_xfer_mode_t epd_xfer_mode(void) { return s_xfer; }
@@ -134,7 +102,8 @@ const char *epd_xfer_mode_name(epd_xfer_mode_t mode)
 void epd_set_frame_mode(epd_frame_mode_t mode)
 {
     s_frame_mode = mode;
-    ESP_LOGW(TAG, "frame strategy: %s", FRAME_NAMES[mode]);
+    ESP_LOGW(TAG, "A0 frame strategy is fixed to row windows; compatibility mode=%s",
+             FRAME_NAMES[mode]);
 }
 
 epd_frame_mode_t epd_frame_mode(void) { return s_frame_mode; }
@@ -155,8 +124,8 @@ static bool s_interleaved = false;
 void epd_set_interleaved(bool enabled)
 {
     s_interleaved = enabled;
-    ESP_LOGW(TAG, "frame write: %s",
-             enabled ? "interleaved per-line (SE0398NZ07A0)" : "streamed");
+    ESP_LOGW(TAG, "MoInk A0 row-window mapping uses rowmap; legacy flag=%d",
+             (int)enabled);
 }
 
 bool epd_interleaved(void) { return s_interleaved; }
@@ -171,56 +140,26 @@ void epd_set_column_major(bool enabled)
 
 bool epd_column_major(void) { return s_column_major; }
 
-/* Physical gate order from SE0398NZ07A0.cpp: logical rows 0..275 map to
- * even physical rows, then logical rows 276..551 map to odd rows in reverse. */
+/* MoInk A0 consumes image rows bottom-up and maps them onto alternating
+ * physical gate banks. */
 static epd_rowmap_t s_rowmap = EPD_MAP_INTERLEAVE;
 
 static int physical_row(int logical)
 {
     switch (s_rowmap) {
-    case EPD_MAP_INTERLEAVE:
-        if (logical < EPD_HEIGHT / 2) {
-            return logical * 2;
-        }
-        return EPD_HEIGHT - 1 - 2 * (logical - EPD_HEIGHT / 2);
-    case EPD_MAP_INTERLEAVE2:
-        if (logical < EPD_HEIGHT / 2) {
-            return logical * 2 + 1;
-        }
-        return EPD_HEIGHT - 2 - 2 * (logical - EPD_HEIGHT / 2);
+    case EPD_MAP_INTERLEAVE: {
+        const int scan = EPD_HEIGHT - 1 - logical;
+        return scan < EPD_HEIGHT / 2 ? scan * 2
+                                     : 2 * (EPD_HEIGHT - scan) - 1;
+    }
+    case EPD_MAP_INTERLEAVE2: {
+        const int scan = EPD_HEIGHT - 1 - logical;
+        return scan < EPD_HEIGHT / 2 ? scan * 2 + 1
+                                     : 2 * (EPD_HEIGHT - scan) - 2;
+    }
     case EPD_MAP_LINEAR:
     default:
         return logical;
-    }
-}
-
-/* Inverse of physical_row() for mapped frame streaming. */
-static int logical_row_for_physical(int physical)
-{
-    switch (s_rowmap) {
-    case EPD_MAP_INTERLEAVE:
-        if (physical >= 0 && physical <= EPD_HEIGHT - 2 &&
-            (physical & 1) == 0) {
-            return physical / 2;
-        }
-        if (physical >= 1 && physical < EPD_HEIGHT &&
-            (physical & 1) != 0) {
-            return EPD_HEIGHT / 2 + (EPD_HEIGHT - 1 - physical) / 2;
-        }
-        return -1;
-    case EPD_MAP_INTERLEAVE2:
-        if (physical >= 1 && physical < EPD_HEIGHT &&
-            (physical & 1) != 0) {
-            return (physical - 1) / 2;
-        }
-        if (physical >= 0 && physical <= EPD_HEIGHT - 2 &&
-            (physical & 1) == 0) {
-            return EPD_HEIGHT / 2 + (EPD_HEIGHT - 2 - physical) / 2;
-        }
-        return -1;
-    case EPD_MAP_LINEAR:
-    default:
-        return physical >= 0 && physical < EPD_HEIGHT ? physical : -1;
     }
 }
 
@@ -243,80 +182,46 @@ void epd_set_psr_normal(bool normal)
              normal ? "reference (SHL=1 UD=1)" : "flipped (SHL=0 UD=0)");
 }
 
-/* JD79665 requires the controller-sized 800x600 frame on every DTM write. */
+/* MoInk A0 uses a one-row PTL window before every DTM write. */
 static bool s_physical_frame = true;
 
 void epd_set_physical_frame(bool enabled)
 {
-    s_physical_frame = enabled;
-    ESP_LOGW(TAG, "physical frame: %s",
-             enabled ? "800x600 padded" : "768x552 tight");
+    s_physical_frame = true;
+    ESP_LOGW(TAG, "MoInk A0 uses unpadded 768x552 geometry (requested padded mode: %s)",
+             enabled ? "enabled" : "disabled");
 }
 
 bool epd_physical_frame(void) { return s_physical_frame; }
 
-/* SE0398NZ07A0 reference sequence goes directly from line DTM writes to
- * PON -> DRF. It does not issue DSP (0x11); doing so leaves this controller
- * busy before DRF and produces no visible refresh. */
-static bool s_data_stop = false;
-
+/* The MoInk A0 sequence goes directly from row writes to DRF without DSP. */
 void epd_set_data_stop(bool enabled)
 {
-    s_data_stop = enabled;
-    ESP_LOGW(TAG, "R11H data stop command: %s", enabled ? "ON" : "OFF");
+    if (enabled) {
+        ESP_LOGW(TAG, "MoInk A0 does not use R11H/DSP; request ignored");
+    }
 }
 
-bool epd_data_stop_enabled(void) { return s_data_stop; }
-
-/*
- * R11H (DSP) does two things: it terminates the data transmission and its
- * first parameter reports Data_flag, which is 1 only when the controller
- * received a complete frame. The datasheet also states that after 10h or 11h
- * with Data_flag=1, BUSY_N goes low and the panel starts refreshing.
- */
-static esp_err_t write_cmd(uint8_t cmd);
-static esp_err_t write_data(uint8_t data);
-static esp_err_t write_data_block_continuous(const uint8_t *data, size_t len);
+bool epd_data_stop_enabled(void) { return false; }
 
 esp_err_t epd_data_stop(bool *data_flag)
 {
-    esp_err_t err = write_cmd(CMD_DSP);
-    if (err != ESP_OK) {
-        return err;
-    }
-
-    gpio_set_level(PIN_EPD_DC, 1);
-    spi_transaction_t t = {
-        .flags = SPI_TRANS_USE_RXDATA,
-        .length = 8,
-    };
-    /* A read needs the bus to shift in; a dummy byte is clocked out. */
-    t.tx_buffer = NULL;
-    err = spi_device_polling_transmit(s_spi, &t);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "DSP read failed: %s", esp_err_to_name(err));
-        return err;
-    }
-    uint8_t value = t.rx_data[0];
-    if (data_flag) {
-        *data_flag = (value & 0x80u) != 0;
-    }
-    s_diag.last_data_flag = (value & 0x80u) != 0;
-    s_diag.last_dsp_value = value;
-    ESP_LOGI(TAG, "DSP: Data_flag=%d (raw 0x%02x) -> %s", (value >> 7) & 1,
-             value, (value & 0x80u) ? "complete frame received"
-                                    : "controller says frame is INCOMPLETE");
-    return ESP_OK;
+    if (data_flag) *data_flag = false;
+    return ESP_ERR_NOT_SUPPORTED;
 }
 
-/* One padded physical row, produced on demand so no 120 KB buffer is needed. */
-static void strip_phys_line(int logical, uint8_t *out, uint8_t padding)
+static esp_err_t write_cmd(uint8_t cmd);
+
+static void pack_moink_a0_row(int logical, uint8_t *out)
 {
-    memset(out, padding, EPD_PHYS_BYTES_PER_LINE);
     const int row = logical - s_strip_y0;
-    if (row >= 0 && row < (int)EPD_STRIP_ROWS) {
-        memcpy(out + EPD_PHYS_X_OFFSET / 4, s_strip[row],
-               EPD_BYTES_PER_LINE);
+    const uint8_t *src = s_strip[row];
+    for (int i = 0; i < EPD_BYTES_PER_LINE; ++i) {
+        const uint8_t value = src[EPD_BYTES_PER_LINE - 1 - i];
+        out[i] = (uint8_t)(((value & 0x03u) << 6) |
+                           ((value & 0x0Cu) << 2) |
+                           ((value & 0x30u) >> 2) |
+                           ((value & 0xC0u) >> 6));
     }
 }
 
@@ -348,7 +253,7 @@ void epd_set_clock_hz(uint32_t hz)
     spi_device_interface_config_t devcfg = {
         .clock_speed_hz = (int)hz,
         .mode = 0,
-        .spics_io_num = PIN_EPD_CS,
+        .spics_io_num = -1,
         .queue_size = 1,
     };
     esp_err_t err = spi_bus_add_device(EPD_SPI_HOST, &devcfg, &s_spi);
@@ -418,101 +323,27 @@ static esp_err_t spi_tx(const uint8_t *buf, size_t len)
 static esp_err_t write_cmd(uint8_t cmd)
 {
     gpio_set_level(PIN_EPD_DC, 0);
-    return spi_tx(&cmd, 1);
-}
-
-static esp_err_t write_data(uint8_t data)
-{
-    gpio_set_level(PIN_EPD_DC, 1);
-    return spi_tx(&data, 1);
-}
-
-/* Data is sent in chunks: one transaction per byte would cost >100000
- * transactions per frame, one transaction for the whole frame risks per-
- * transaction length limits. 8 KiB is the sweet spot. */
-#define EPD_DATA_CHUNK 8192
-
-static esp_err_t write_data_block(const uint8_t *data, size_t len)
-{
-    gpio_set_level(PIN_EPD_DC, 1);
-
-    if (s_xfer == EPD_XFER_CONTINUOUS) {
-        return write_data_block_continuous(data, len);
-    }
-
-    switch (s_xfer) {
-    case EPD_XFER_BYTE:
-        for (size_t i = 0; i < len; i++) {
-            esp_err_t err = spi_tx(&data[i], 1);
-            if (err != ESP_OK) {
-                return err;
-            }
-        }
-        return ESP_OK;
-
-    case EPD_XFER_LINE:
-        while (len > 0) {
-            size_t n = len > EPD_BYTES_PER_LINE ? EPD_BYTES_PER_LINE : len;
-            esp_err_t err = spi_tx(data, n);
-            if (err != ESP_OK) {
-                return err;
-            }
-            data += n;
-            len -= n;
-        }
-        return ESP_OK;
-
-    case EPD_XFER_CHUNK:
-    default:
-        while (len > 0) {
-            size_t n = len > EPD_DATA_CHUNK ? EPD_DATA_CHUNK : len;
-            esp_err_t err = spi_tx(data, n);
-            if (err != ESP_OK) {
-                return err;
-            }
-            data += n;
-            len -= n;
-        }
-        return ESP_OK;
-    }
-}
-
-/* Retain CS across bounded SPI transactions for a payload. The DTM command
- * itself is a separate command transaction, matching the public JD79665
- * driver; this keeps only the payload stream contiguous. */
-static esp_err_t write_data_block_continuous(const uint8_t *data, size_t len)
-{
-    esp_err_t err = spi_device_acquire_bus(s_spi, portMAX_DELAY);
-    if (err != ESP_OK) {
-        return err;
-    }
-
-    while (len > 0) {
-        size_t n = len > EPD_DATA_CHUNK ? EPD_DATA_CHUNK : len;
-        const uint8_t *tx = data;
-        spi_transaction_t t = {
-            .length = n * 8,
-            .tx_buffer = tx,
-            .flags = (len > n) ? SPI_TRANS_CS_KEEP_ACTIVE : 0,
-        };
-        err = spi_device_polling_transmit(s_spi, &t);
-        if (err != ESP_OK) {
-            break;
-        }
-        data += n;
-        len -= n;
-    }
-    spi_device_release_bus(s_spi);
+    gpio_set_level(PIN_EPD_CS, 0);
+    esp_err_t err = spi_tx(&cmd, 1);
+    gpio_set_level(PIN_EPD_CS, 1);
     return err;
 }
 
 static esp_err_t cmd_with_data(uint8_t cmd, const uint8_t *data, size_t len)
 {
-    esp_err_t err = write_cmd(cmd);
+    gpio_set_level(PIN_EPD_CS, 0);
+    gpio_set_level(PIN_EPD_DC, 0);
+    esp_err_t err = spi_tx(&cmd, 1);
     if (err != ESP_OK) {
+        gpio_set_level(PIN_EPD_CS, 1);
         return err;
     }
-    return write_data_block(data, len);
+    if (len > 0) {
+        gpio_set_level(PIN_EPD_DC, 1);
+        err = spi_tx(data, len);
+    }
+    gpio_set_level(PIN_EPD_CS, 1);
+    return err;
 }
 
 /* -------------------------------------------------------------------- busy - */
@@ -610,8 +441,8 @@ esp_err_t epd_bus_init(void)
     spi_device_interface_config_t devcfg = {
         .clock_speed_hz = (int)s_clock_hz,
         .mode = 0,
-        .spics_io_num = PIN_EPD_CS,
-        /* CS is driven by the peripheral, so every transaction is framed. */
+        .spics_io_num = -1,
+        /* MoInk A0 drives CS manually around command/data sequences. */
         .queue_size = 1,
     };
     err = spi_bus_add_device(EPD_SPI_HOST, &devcfg, &s_spi);
@@ -632,7 +463,6 @@ esp_err_t epd_bus_init(void)
 esp_err_t epd_init(void)
 {
     s_clock_profile_loaded = false;
-    s_custom_registers = true; /* A failed reset/init must be retried. */
     if (!s_bus_ready) {
         esp_err_t err = epd_bus_init();
         if (err != ESP_OK) {
@@ -661,95 +491,27 @@ esp_err_t epd_init(void)
     /* MoInk A0 waits 30 ms after BUSY release before programming registers. */
     vTaskDelay(pdMS_TO_TICKS(30));
 
-    /* Two init tables exist for this panel in the reference repository. */
-    if (s_init_variant) {
-        ESP_LOGW(TAG, "init variant B: PSR + 0x61 only (EPD_3IN98G_Init)");
-        static const uint8_t psr_b[] = {0x0B};
-        static const uint8_t tres_b[] = {EPD_PHYS_WIDTH >> 8, EPD_PHYS_WIDTH & 0xFF,
-                                         EPD_PHYS_HEIGHT >> 8, EPD_PHYS_HEIGHT & 0xFF};
-        esp_err_t e1 = cmd_with_data(CMD_PSR, psr_b, sizeof(psr_b));
-        if (e1 != ESP_OK) {
-            stage_fail(EPD_STAGE_REGISTERS, e1, "variant B PSR");
-            return e1;
-        }
-        esp_err_t e2 = cmd_with_data(CMD_TRES, tres_b, sizeof(tres_b));
-        if (e2 != ESP_OK) {
-            stage_fail(EPD_STAGE_REGISTERS, e2, "variant B TRES");
-            return e2;
-        }
-        s_custom_registers = false;
-        s_diag.last_stage = EPD_STAGE_IDLE;
-        s_diag.last_err = ESP_OK;
-        ESP_LOGI(TAG, "panel registers programmed (variant B)");
-        return ESP_OK;
+    s_diag.last_stage = EPD_STAGE_REGISTERS;
+    const uint8_t psr[] = {s_psr_normal ? 0x0B : 0x03};
+    const uint8_t tres[] = {
+        EPD_WIDTH >> 8, EPD_WIDTH & 0xFF,
+        EPD_HEIGHT >> 8, EPD_HEIGHT & 0xFF
+    };
+    err = cmd_with_data(CMD_PSR, psr, sizeof(psr));
+    if (err == ESP_OK) err = cmd_with_data(CMD_TRES, tres, sizeof(tres));
+    if (err != ESP_OK) {
+        stage_fail(EPD_STAGE_REGISTERS, err, "MoInk A0 PSR/TRES");
+        return err;
     }
 
-    /* The calibration page shows the image mirrored in x and flipped in y,
-     * i.e. rotated 180 degrees. PSR bits SHL (shift direction) and UD (gate
-     * scan direction) control exactly that. */
-    uint8_t psr0 = s_psr_normal ? 0x4B : 0x43;
-    ESP_LOGW(TAG, "PSR1 = 0x%02x (%s)", psr0,
-             s_psr_normal ? "SHL=1 UD=1, reference default"
-                          : "SHL=0 UD=0, 180 degree flip");
-
-    /* --- register table ------------------------------------------------- */
-    s_diag.last_stage = EPD_STAGE_REGISTERS;
-
-#define EPD_CHECK(expr)                        \
-    do {                                       \
-        err = (expr);                          \
-        if (err != ESP_OK) {                   \
-            stage_fail(EPD_STAGE_REGISTERS, err, #expr); \
-            return err;                        \
-        }                                      \
-    } while (0)
-
-    static const uint8_t an_tm[]  = {0x49, 0x55, 0x20, 0x08, 0x09, 0x18};
-    static const uint8_t pwr[]    = {0x3F};
-    const uint8_t psr[]           = {psr0, 0x69};
-    static const uint8_t tcon[]   = {0x02, 0x00};
-    static const uint8_t vcom[]   = {0x3F};
-    static const uint8_t tres[]   = {EPD_PHYS_WIDTH >> 8, EPD_PHYS_WIDTH & 0xFF,
-                                     EPD_PHYS_HEIGHT >> 8, EPD_PHYS_HEIGHT & 0xFF};
-    static const uint8_t gsst[]   = {0x10, 0x00, 0x20, 0x00};
-
-    EPD_CHECK(cmd_with_data(CMD_AN_TM, an_tm, sizeof(an_tm)));
-    EPD_CHECK(cmd_with_data(CMD_PWR, pwr, sizeof(pwr)));
-    EPD_CHECK(cmd_with_data(CMD_PSR, psr, sizeof(psr)));
-    { static const uint8_t d[] = {0x40, 0x1F, 0x1F, 0x2C};
-      EPD_CHECK(cmd_with_data(0x05, d, sizeof(d))); }
-    { static const uint8_t d[] = {0x6F, 0x1F, 0x1F, 0x22};
-      EPD_CHECK(cmd_with_data(0x08, d, sizeof(d))); }
-    { static const uint8_t d[] = {0x6F, 0x1F, 0x14, 0x14};
-      EPD_CHECK(cmd_with_data(CMD_BTST, d, sizeof(d))); }
-    { static const uint8_t d[] = {0x00, 0x54, 0x00, 0x44};
-      EPD_CHECK(cmd_with_data(0x03, d, sizeof(d))); }
-    EPD_CHECK(cmd_with_data(CMD_TCON, tcon, sizeof(tcon)));
-    { static const uint8_t d[] = {0x08};
-      EPD_CHECK(cmd_with_data(CMD_PLL, d, sizeof(d))); }
-    EPD_CHECK(cmd_with_data(CMD_VCOM, vcom, sizeof(vcom)));
-    EPD_CHECK(cmd_with_data(CMD_TRES, tres, sizeof(tres)));
-    EPD_CHECK(cmd_with_data(CMD_GSST, gsst, sizeof(gsst)));
-    { static const uint8_t d[] = {0x2F};
-      EPD_CHECK(cmd_with_data(CMD_CCSET, d, sizeof(d))); }
-    { static const uint8_t d[] = {0x01};
-      EPD_CHECK(cmd_with_data(CMD_TSSET, d, sizeof(d))); }
-
-    /* Full-panel partial window; PMODE=1 as in the reference driver. */
-    { uint8_t w[9] = {0x00, 0x00,
-                      (EPD_PHYS_WIDTH - 1) >> 8, (EPD_PHYS_WIDTH - 1) & 0xFF,
-                      0x00, 0x00,
-                      (EPD_PHYS_HEIGHT - 1) >> 8, (EPD_PHYS_HEIGHT - 1) & 0xFF,
-                      0x01};
-      EPD_CHECK(cmd_with_data(CMD_PTL, w, sizeof(w))); }
-#undef EPD_CHECK
+    err = epd_power_on();
+    if (err != ESP_OK) return err;
 
     s_diag.last_stage = EPD_STAGE_IDLE;
     s_diag.last_err = ESP_OK;
-    ESP_LOGI(TAG, "panel registers programmed (controller %dx%d, image %dx%d, %d byte frame)",
-             EPD_PHYS_WIDTH, EPD_PHYS_HEIGHT, EPD_WIDTH, EPD_HEIGHT,
+    ESP_LOGI(TAG, "MoInk A0 registers programmed (%dx%d, %d byte frame)",
+             EPD_WIDTH, EPD_HEIGHT,
              EPD_PHYS_FRAME_BYTES);
-    s_custom_registers = false;
     return ESP_OK;
 }
 
@@ -949,10 +711,8 @@ void epd_fb_char(int x, int y, char c, uint8_t color, int scale)
 
 static esp_err_t epd_set_full_window(void)
 {
-    /* Match the window to the frame we actually transmit: the panel is driven
-     * from the whole physical frame in physical mode. */
-    uint16_t w = s_physical_frame ? EPD_PHYS_WIDTH : EPD_WIDTH;
-    uint16_t h = s_physical_frame ? EPD_PHYS_HEIGHT : EPD_HEIGHT;
+    const uint16_t w = EPD_WIDTH;
+    const uint16_t h = EPD_HEIGHT;
     uint8_t win[9] = {0x00, 0x00,
                       (uint8_t)((w - 1) >> 8), (uint8_t)((w - 1) & 0xFF),
                       0x00, 0x00,
@@ -961,10 +721,9 @@ static esp_err_t epd_set_full_window(void)
     return cmd_with_data(CMD_PTL, win, sizeof(win));
 }
 
-/* Same custom PSR and power settings as the reference waveform project. */
+/* Existing R27 local-refresh profile retained from the application driver. */
 static esp_err_t epd_custom_registers(uint8_t pll)
 {
-    s_custom_registers = true;
     const uint8_t psr[] = {0x4b, 0xf9};
     const uint8_t power[] = {0x3f, 0x00, 0x14, 0x00, 0x50, 0x14};
     esp_err_t err = cmd_with_data(CMD_PSR, psr, sizeof(psr));
@@ -1026,12 +785,18 @@ static esp_err_t epd_set_visible_window(const display_rect_t *rect)
         rect->x > EPD_WIDTH - rect->width || rect->y > EPD_HEIGHT - rect->height) {
         return ESP_ERR_INVALID_ARG;
     }
-    /* PSR=4BF9 uses the same mirrored PTL addressing as the lab ROI driver. */
-    const uint16_t x0 = (uint16_t)(EPD_PHYS_WIDTH - EPD_PHYS_X_OFFSET - rect->x - rect->width);
+    const uint16_t x0 =
+        (uint16_t)(EPD_WIDTH - rect->x - rect->width);
     const uint16_t x1 = (uint16_t)(x0 + rect->width - 1);
-    const uint16_t y1 = (uint16_t)(rect->y + rect->height - 1);
+    uint16_t y0 = (uint16_t)physical_row(rect->y);
+    uint16_t y1 = y0;
+    for (int row = 1; row < rect->height; ++row) {
+        const uint16_t py = (uint16_t)physical_row(rect->y + row);
+        if (py < y0) y0 = py;
+        if (py > y1) y1 = py;
+    }
     const uint8_t window[9] = {
-        x0 >> 8, x0, x1 >> 8, x1, rect->y >> 8, rect->y, y1 >> 8, y1, 1
+        x0 >> 8, x0, x1 >> 8, x1, y0 >> 8, y0, y1 >> 8, y1, 1
     };
     return cmd_with_data(CMD_PTL, window, sizeof(window));
 }
@@ -1039,7 +804,7 @@ static esp_err_t epd_set_visible_window(const display_rect_t *rect)
 static esp_err_t epd_set_visible_row(const display_rect_t *rect, int native_y)
 {
     const uint16_t x0 =
-        (uint16_t)(EPD_PHYS_WIDTH - EPD_PHYS_X_OFFSET - rect->x - rect->width);
+        (uint16_t)(EPD_WIDTH - rect->x - rect->width);
     const uint16_t x1 = (uint16_t)(x0 + rect->width - 1);
     const uint16_t physical_y = (uint16_t)physical_row(native_y);
     const uint8_t window[9] = {
@@ -1053,56 +818,28 @@ static esp_err_t epd_update_bw_region(const display_rect_t *rect,
                                       epd_bw_region_row_fn render_row,
                                       void *ctx)
 {
-    if (s_rowmap != EPD_MAP_LINEAR) {
-        uint8_t line[EPD_WIDTH / 4];
-        for (int row = 0; row < rect->height; ++row) {
-            esp_err_t err = render_row(ctx, rect->y + row, line);
-            if (err != ESP_OK) return err;
-            err = epd_set_visible_row(rect, rect->y + row);
-            if (err == ESP_OK) err = write_cmd(CMD_DTM);
-            if (err != ESP_OK) return err;
-
-            err = spi_device_acquire_bus(s_spi, portMAX_DELAY);
-            if (err != ESP_OK) return err;
-            gpio_set_level(PIN_EPD_DC, 1);
-            spi_transaction_t transaction = {
-                .length = (size_t)rect->width / 4u * 8u,
-                .tx_buffer = line,
-            };
-            err = spi_device_polling_transmit(s_spi, &transaction);
-            spi_device_release_bus(s_spi);
-            if (err != ESP_OK) return err;
-        }
-
-        /* A half-screen mapping cannot be represented by one rectangular
-         * PTL window. Refresh the full controller frame after writing the
-         * region, while keeping the region-only RAM update API. */
-        esp_err_t err = epd_set_full_window();
-        return err == ESP_OK ? epd_checked_refresh(18, 8401) : err;
-    }
-
-    esp_err_t err = epd_set_visible_window(rect);
-    if (err == ESP_OK) err = write_cmd(CMD_DTM);
-    if (err != ESP_OK) return err;
-
     uint8_t line[EPD_WIDTH / 4];
-    err = spi_device_acquire_bus(s_spi, portMAX_DELAY);
+    esp_err_t err = spi_device_acquire_bus(s_spi, portMAX_DELAY);
     if (err != ESP_OK) return err;
-    gpio_set_level(PIN_EPD_DC, 1);
     for (int row = 0; row < rect->height; ++row) {
         err = render_row(ctx, rect->y + row, line);
         if (err != ESP_OK) break;
+        err = epd_set_visible_row(rect, rect->y + row);
+        if (err == ESP_OK) err = write_cmd(CMD_DTM);
+        if (err != ESP_OK) break;
+
+        gpio_set_level(PIN_EPD_DC, 1);
+        gpio_set_level(PIN_EPD_CS, 0);
         spi_transaction_t transaction = {
             .length = (size_t)rect->width / 4u * 8u,
             .tx_buffer = line,
-            .flags = row + 1 < rect->height ? SPI_TRANS_CS_KEEP_ACTIVE : 0,
         };
         err = spi_device_polling_transmit(s_spi, &transaction);
+        gpio_set_level(PIN_EPD_CS, 1);
         if (err != ESP_OK) break;
     }
     spi_device_release_bus(s_spi);
     if (err != ESP_OK) return err;
-    /* Refresh the same ROI. Never let the normal full-screen path widen it. */
     err = epd_set_visible_window(rect);
     return err == ESP_OK ? epd_checked_refresh(18, 8401) : err;
 }
@@ -1117,14 +854,13 @@ static esp_err_t epd_finish_powered(esp_err_t result)
             result = off;
         }
     }
-    if (result != ESP_OK) s_custom_registers = true;
     return result;
 }
 
 esp_err_t epd_partial_bw_update(const display_rect_t *visible_rect,
                                 epd_bw_region_row_fn render_row, void *ctx)
 {
-    if (!s_psr_normal || !s_physical_frame || s_init_variant || s_clock_hz > 20000000) {
+    if (!s_psr_normal || !s_physical_frame || s_clock_hz > 20000000) {
         return ESP_ERR_INVALID_STATE;
     }
     if (!visible_rect || !render_row || !s_bus_ready ||
@@ -1155,95 +891,83 @@ esp_err_t epd_partial_bw_update(const display_rect_t *visible_rect,
 }
 
 /*
- * Transmit the controller-sized 800x600 frame as 16-row strips. The render
- * callback fills the active strip in native coordinates before each group of
- * physical rows is streamed. Reuses the proven "one bus acquisition + row-
- * continuous SPI" mechanism from the old full-frame writer.
+ * Transmit the MoInk A0 frame through one-row windows while rendering on
+ * demand into the existing 16-row strip buffer.
  */
 static esp_err_t epd_write_strips_padded(epd_strip_render_fn render, void *ctx, uint8_t padding)
 {
     if (!s_bus_ready) return ESP_ERR_INVALID_STATE;
     s_diag.last_stage = EPD_STAGE_DATA;
     const int64_t started_us = esp_timer_get_time();
+    (void)padding;
 
-    esp_err_t err = epd_set_full_window();
-    if (err != ESP_OK) { stage_fail(EPD_STAGE_DATA, err, "set full window"); return err; }
-    err = write_cmd(CMD_DTM);
-    if (err != ESP_OK) { stage_fail(EPD_STAGE_DATA, err, "DTM"); return err; }
-
-    static uint8_t line[EPD_PHYS_BYTES_PER_LINE];
-    err = spi_device_acquire_bus(s_spi, portMAX_DELAY);
-    if (err != ESP_OK) { stage_fail(EPD_STAGE_DATA, err, "acquire strip bus"); return err; }
-    gpio_set_level(PIN_EPD_DC, 1);
-
-    int py = 0;
-    if (s_rowmap == EPD_MAP_LINEAR) {
-        for (int y0 = 0; y0 < EPD_HEIGHT; y0 += (int)EPD_STRIP_ROWS) {
-            epd_strip_begin(y0);
-            if (render) {
-                err = render(ctx, y0);
-                if (err != ESP_OK) break;
-            }
-            for (int r = 0; r < (int)EPD_STRIP_ROWS; ++r) {
-                strip_phys_line(y0 + r, line, padding);
-                spi_transaction_t t = {
-                    .length = EPD_PHYS_BYTES_PER_LINE * 8,
-                    .tx_buffer = line,
-                    .flags = (py + 1 < EPD_PHYS_HEIGHT) ? SPI_TRANS_CS_KEEP_ACTIVE : 0,
-                };
-                err = spi_device_polling_transmit(s_spi, &t);
-                if (err != ESP_OK) break;
-                ++py;
-                if (py >= EPD_PHYS_HEIGHT) break;
-            }
-            if (err != ESP_OK) break;
-        }
-    } else {
-        for (int physical = 0;
-             err == ESP_OK && physical < EPD_PHYS_HEIGHT; ++physical) {
-            int logical = logical_row_for_physical(physical);
-            if (logical >= 0) {
-                int y0 = logical - logical % (int)EPD_STRIP_ROWS;
-                if (!s_strip_active || s_strip_y0 != y0) {
-                    epd_strip_begin(y0);
-                    if (render) err = render(ctx, y0);
-                }
-                if (err == ESP_OK) {
-                    strip_phys_line(logical, line, padding);
-                }
-            } else {
-                memset(line, padding, EPD_PHYS_BYTES_PER_LINE);
-            }
-            if (err != ESP_OK) break;
-            spi_transaction_t t = {
-                .length = EPD_PHYS_BYTES_PER_LINE * 8,
-                .tx_buffer = line,
-                .flags = (physical + 1 < EPD_PHYS_HEIGHT) ? SPI_TRANS_CS_KEEP_ACTIVE : 0,
-            };
-            err = spi_device_polling_transmit(s_spi, &t);
-            ++py;
-        }
+    static uint8_t line[EPD_BYTES_PER_LINE];
+    esp_err_t err = spi_device_acquire_bus(s_spi, portMAX_DELAY);
+    if (err != ESP_OK) {
+        stage_fail(EPD_STAGE_DATA, err, "acquire row bus");
+        return err;
     }
-    /* 补足图像区之后的物理行（552..599）为白色，凑满 600 行控制器帧。 */
-    while (err == ESP_OK && py < EPD_PHYS_HEIGHT) {
-        memset(line, padding, EPD_PHYS_BYTES_PER_LINE);
-        spi_transaction_t t = {
-            .length = EPD_PHYS_BYTES_PER_LINE * 8,
-            .tx_buffer = line,
-            .flags = (py + 1 < EPD_PHYS_HEIGHT) ? SPI_TRANS_CS_KEEP_ACTIVE : 0,
+
+    int cached_strip = -1;
+    for (int scan = 0; scan < EPD_HEIGHT; ++scan) {
+        int logical;
+        int gate;
+        if (s_rowmap == EPD_MAP_LINEAR) {
+            logical = scan;
+            gate = scan;
+        } else {
+            logical = EPD_HEIGHT - 1 - scan;
+            if (s_rowmap == EPD_MAP_INTERLEAVE) {
+                gate = scan < EPD_HEIGHT / 2
+                    ? scan * 2
+                    : 2 * (EPD_HEIGHT - scan) - 1;
+            } else {
+                gate = scan < EPD_HEIGHT / 2
+                    ? scan * 2 + 1
+                    : 2 * (EPD_HEIGHT - scan) - 2;
+            }
+        }
+
+        const int strip_y = logical - logical % (int)EPD_STRIP_ROWS;
+        if (strip_y != cached_strip) {
+            epd_strip_begin(strip_y);
+            if (render) {
+                err = render(ctx, strip_y);
+                if (err != ESP_OK) break;
+            }
+            cached_strip = strip_y;
+        }
+
+        pack_moink_a0_row(logical, line);
+        const uint8_t window[9] = {
+            0x00, 0x00,
+            (uint8_t)((EPD_WIDTH - 1) >> 8), (uint8_t)(EPD_WIDTH - 1),
+            (uint8_t)(gate >> 8), (uint8_t)gate,
+            (uint8_t)(gate >> 8), (uint8_t)gate,
+            0x01,
         };
-        err = spi_device_polling_transmit(s_spi, &t);
-        ++py;
+        err = cmd_with_data(CMD_PTL, window, sizeof(window));
+        if (err == ESP_OK) err = write_cmd(CMD_DTM);
+        if (err != ESP_OK) break;
+
+        gpio_set_level(PIN_EPD_DC, 1);
+        gpio_set_level(PIN_EPD_CS, 0);
+        err = spi_tx(line, sizeof(line));
+        gpio_set_level(PIN_EPD_CS, 1);
+        if (err != ESP_OK) break;
     }
     spi_device_release_bus(s_spi);
-    if (err != ESP_OK) { stage_fail(EPD_STAGE_DATA, err, "strip payload"); return err; }
+    if (err != ESP_OK) {
+        stage_fail(EPD_STAGE_DATA, err, "MoInk A0 row transfer");
+        return err;
+    }
 
     s_diag.frame_count++;
-    s_diag.bytes_sent += EPD_PHYS_FRAME_BYTES;
+    s_diag.bytes_sent += EPD_FRAME_BYTES;
     s_diag.last_stage = EPD_STAGE_IDLE;
     s_diag.last_err = ESP_OK;
-    ESP_LOGD(TAG, "strip frame sent: %d rows, %u bytes total in %lld ms",
-             EPD_PHYS_HEIGHT, (unsigned)EPD_PHYS_FRAME_BYTES,
+    ESP_LOGD(TAG, "MoInk A0 frame sent: %d rows, %u bytes total in %lld ms",
+             EPD_HEIGHT, (unsigned)EPD_FRAME_BYTES,
              (esp_timer_get_time() - started_us) / 1000);
     return ESP_OK;
 }
@@ -1258,11 +982,18 @@ esp_err_t epd_write_line(int y, const uint8_t *line192)
     if (!s_bus_ready || y < 0 || y >= EPD_PHYS_HEIGHT) {
         return ESP_ERR_INVALID_ARG;
     }
-    /* Single-row window, as in SE0398NZ07A0::setWriteRow(). */
+    uint8_t row[EPD_BYTES_PER_LINE];
+    for (int i = 0; i < EPD_BYTES_PER_LINE; ++i) {
+        const uint8_t value = line192[EPD_BYTES_PER_LINE - 1 - i];
+        row[i] = (uint8_t)(((value & 0x03u) << 6) |
+                           ((value & 0x0Cu) << 2) |
+                           ((value & 0x30u) >> 2) |
+                           ((value & 0xC0u) >> 6));
+    }
+    const uint16_t gate = (uint16_t)physical_row(y);
     uint8_t w[9] = {0x00, 0x00,
                     (EPD_WIDTH - 1) >> 8, (EPD_WIDTH - 1) & 0xFF,
-                    (uint8_t)(y >> 8), (uint8_t)(y & 0xFF),
-                    (uint8_t)(y >> 8), (uint8_t)(y & 0xFF),
+                    gate >> 8, gate, gate >> 8, gate,
                     0x01};
     esp_err_t err = cmd_with_data(CMD_PTL, w, sizeof(w));
     if (err != ESP_OK) {
@@ -1272,7 +1003,11 @@ esp_err_t epd_write_line(int y, const uint8_t *line192)
     if (err != ESP_OK) {
         return err;
     }
-    return write_data_block(line192, EPD_BYTES_PER_LINE);
+    gpio_set_level(PIN_EPD_DC, 1);
+    gpio_set_level(PIN_EPD_CS, 0);
+    err = spi_tx(row, sizeof(row));
+    gpio_set_level(PIN_EPD_CS, 1);
+    return err;
 }
 
 esp_err_t epd_power_on(void)
@@ -1301,27 +1036,21 @@ static bool should_cancel(epd_cancel_fn cancel)
 static esp_err_t epd_refresh_full(bool then_power_off, epd_cancel_fn cancel)
 {
     s_diag.last_stage = EPD_STAGE_REFRESH;
-    /* The public JD79665 sequence reasserts the complete physical PTL before
-     * DRF. This also prevents a preceding diagnostic row write from leaving
-     * a stale partial window active. */
+    /* Restore the full A0 PTL after the final per-row window write. */
     esp_err_t err = s_physical_frame ? epd_set_full_window() : ESP_OK;
     if (err != ESP_OK) {
         stage_fail(EPD_STAGE_REFRESH, err, "restore full physical window");
         return err;
     }
     if (should_cancel(cancel)) return ESP_ERR_NOT_FINISHED;
-    err = write_cmd(CMD_DRF);
+    const uint8_t zero = 0;
+    err = cmd_with_data(CMD_DRF, &zero, 1);
     if (err != ESP_OK) {
-        stage_fail(EPD_STAGE_REFRESH, err, "DRF");
-        return err;
-    }
-    err = write_data(0x00);
-    if (err != ESP_OK) {
-        stage_fail(EPD_STAGE_REFRESH, err, "DRF argument");
+        stage_fail(EPD_STAGE_REFRESH, err, "DRF command");
         return err;
     }
     int64_t start = esp_timer_get_time();
-    err = epd_wait_drive();
+    err = epd_wait_busy(EPD_BUSY_TIMEOUT_MS);
     if (err != ESP_OK) {
         stage_fail(EPD_STAGE_REFRESH, err, "DRF BUSY cycle did not complete");
         return err;
@@ -1346,14 +1075,10 @@ esp_err_t epd_refresh(bool then_power_off)
 esp_err_t epd_power_off(void)
 {
     s_diag.last_stage = EPD_STAGE_POWER_OFF;
-    esp_err_t err = write_cmd(CMD_POF);
+    const uint8_t zero = 0;
+    esp_err_t err = cmd_with_data(CMD_POF, &zero, 1);
     if (err != ESP_OK) {
-        stage_fail(EPD_STAGE_POWER_OFF, err, "POF");
-        return err;
-    }
-    err = write_data(0x00);
-    if (err != ESP_OK) {
-        stage_fail(EPD_STAGE_POWER_OFF, err, "POF argument");
+        stage_fail(EPD_STAGE_POWER_OFF, err, "POF command");
         return err;
     }
     err = epd_wait_busy(EPD_BUSY_TIMEOUT_MS);
@@ -1369,11 +1094,8 @@ esp_err_t epd_power_off(void)
 esp_err_t epd_sleep(void)
 {
     s_diag.last_stage = EPD_STAGE_SLEEP;
-    esp_err_t err = write_cmd(CMD_DSLP);
-    if (err != ESP_OK) {
-        return err;
-    }
-    err = write_data(0xA5);
+    const uint8_t sleep_key = 0xA5;
+    esp_err_t err = cmd_with_data(CMD_DSLP, &sleep_key, 1);
     if (err == ESP_OK) {
         vTaskDelay(pdMS_TO_TICKS(200));
     }
@@ -1384,12 +1106,10 @@ esp_err_t epd_display_cancelable(epd_strip_render_fn render, void *ctx,
                                  epd_cancel_fn cancel)
 {
     if (should_cancel(cancel)) return ESP_ERR_NOT_FINISHED;
-    if (s_custom_registers) {
-        const esp_err_t reset = epd_init();
-        if (reset != ESP_OK) return reset;
-        s_clock_profile_loaded = false;
-    }
-    if (should_cancel(cancel)) return ESP_ERR_NOT_FINISHED;
+    const esp_err_t reset = epd_init();
+    if (reset != ESP_OK) return reset;
+    s_clock_profile_loaded = false;
+    if (should_cancel(cancel)) return epd_finish_powered(ESP_ERR_NOT_FINISHED);
     esp_err_t err = epd_power_on();
     if (err == ESP_OK && should_cancel(cancel)) err = ESP_ERR_NOT_FINISHED;
     if (err == ESP_OK) err = epd_write_strips(render, ctx);
@@ -1428,13 +1148,13 @@ static esp_err_t epd_r39_frame(epd_strip_render_fn render, void *ctx,
 
 esp_err_t epd_display_r39(epd_color_strip_fn render, void *ctx, epd_cancel_fn cancel)
 {
-    if (!render || !s_physical_frame || !s_psr_normal || s_init_variant || s_clock_hz > 20000000) {
+    if (!render || !s_physical_frame || !s_psr_normal || s_clock_hz > 20000000) {
         return ESP_ERR_INVALID_STATE;
     }
     if (should_cancel(cancel)) return ESP_ERR_NOT_FINISHED;
     esp_err_t err = epd_init();
     if (err != ESP_OK) return err;
-    if (should_cancel(cancel)) return ESP_ERR_NOT_FINISHED;
+    if (should_cancel(cancel)) return epd_finish_powered(ESP_ERR_NOT_FINISHED);
     err = epd_power_on();
     if (err == ESP_OK) err = epd_r39_frame(NULL, NULL, 0x55, 0, 0, cancel);
     color_frame_t frame = {.render = render, .ctx = ctx, .recipe = -1};

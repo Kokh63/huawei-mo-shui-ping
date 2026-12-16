@@ -34,7 +34,7 @@
 | 项目 | 说明 |
 | --- | --- |
 | MCU | ESP32-C3，内置 4 MB Flash，控制台走 USB-Serial/JTAG |
-| 屏幕 | 3.98 英寸四色墨水屏，可见区 768×552，控制器内部帧 800×600×2bpp（JD79665 系列） |
+| 屏幕 | 3.98 英寸四色墨水屏，可见区 768×552；驱动采用 MoInk A0 的逐行窗口和半屏隔行寻址 |
 | FPC / PCB | [立创开源硬件：3.98 寸四色墨水屏日历相框](https://oshwhub.com/an_ye/project_wgvyuprv) |
 | 结构件 | [MakerWorld：4 寸彩色墨水屏日历相框·华为](https://makerworld.com.cn/zh/models/3014683-4cun-cai-se-mo-shui-ping-ri-li-xiang-kuang-hua-wei#profileId-3541528) |
 
@@ -45,7 +45,7 @@
 main/
 ├── main.c              启动流程、任务编排、串口诊断
 ├── epd_config.h        屏幕几何、引脚、颜色码、时序参数
-├── epd_panel.c/.h      JD79665 面板驱动与刷新流程
+├── epd_panel.c/.h      MoInk A0 面板驱动、条带渲染与刷新流程
 ├── app/                刷新策略、刷新队列、应用状态
 ├── display/            驱动封装、软件旋转、手写画布、点阵字库
 ├── ble/                GATT 服务、协议解帧、命令分发、照片上传

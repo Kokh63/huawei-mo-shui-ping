@@ -1,13 +1,8 @@
 /*
  * 3.98 inch 4-colour (black / white / yellow / red) e-paper on ESP32-C3.
  *
- * Reference: https://github.com/krstc/openepaperlinkforCN
- *   refdoc/BLE_EPD_DISPLAY/EPD_3in98g.cpp          (768x552 BWRY)
- *   refdoc/BLE_EPD_DISPLAY/SE0398NZ07A0.cpp        (same panel, other panel family)
- *   tag_fw/src/epd_driver/jd79665.cpp              (maintainer's production driver)
- *
- * All three sources agree on the same JD79665-family register table and on
- * 2-bits-per-pixel packed data, so that is what this project implements.
+ * The panel driver follows MoInk A0 reset, initialization, transfer and
+ * refresh sequencing. The application renders 768x552 2bpp frames.
  */
 #ifndef EPD_CONFIG_H
 #define EPD_CONFIG_H
@@ -24,27 +19,25 @@
 #define EPD_FRAME_BYTES      (EPD_BYTES_PER_LINE * EPD_HEIGHT) /* 105984 */
 
 /*
- * The controller's built-in frame memory is 800 x 600 x 2 bit and the public
- * JD79665 driver requires that exact transfer geometry. The visible 768x552
- * image is embedded at x=32, y=0; all remaining pixels are packed white.
+ * MoInk A0 uses a 768x552 transfer window and maps the 552 logical rows onto
+ * the panel's interleaved gate order.
  */
-#define EPD_PHYS_WIDTH       800
-#define EPD_PHYS_HEIGHT      600
-#define EPD_PHYS_BYTES_PER_LINE (EPD_PHYS_WIDTH / 4)             /* 200 */
+#define EPD_PHYS_WIDTH       EPD_WIDTH
+#define EPD_PHYS_HEIGHT      EPD_HEIGHT
+#define EPD_PHYS_BYTES_PER_LINE (EPD_PHYS_WIDTH / 4)             /* 192 */
 #define EPD_PHYS_FRAME_BYTES (EPD_PHYS_BYTES_PER_LINE * EPD_PHYS_HEIGHT)
-/* JD79665 public driver layout: the 768x552 visible image starts at x=32,
- * y=0 in the controller's mandatory 800x600 transfer frame. */
-#define EPD_PHYS_X_OFFSET    32
+/* A0 transfers the visible image without physical-frame padding. */
+#define EPD_PHYS_X_OFFSET    0
 #define EPD_PHYS_Y_OFFSET    0
 
-_Static_assert(EPD_PHYS_WIDTH == 800 && EPD_PHYS_HEIGHT == 600,
-               "JD79665 transfer geometry must remain 800x600");
-_Static_assert(EPD_PHYS_BYTES_PER_LINE == 200 && EPD_PHYS_FRAME_BYTES == 120000,
-               "JD79665 frame must be 600 rows of 200 bytes");
-_Static_assert(EPD_PHYS_X_OFFSET == 32 && EPD_PHYS_Y_OFFSET == 0,
-               "JD79665 visible image offset must be (32,0)");
+_Static_assert(EPD_PHYS_WIDTH == 768 && EPD_PHYS_HEIGHT == 552,
+               "MoInk A0 transfer geometry must remain 768x552");
+_Static_assert(EPD_PHYS_BYTES_PER_LINE == 192 && EPD_PHYS_FRAME_BYTES == 105984,
+               "MoInk A0 frame must be 552 rows of 192 bytes");
+_Static_assert(EPD_PHYS_X_OFFSET == 0 && EPD_PHYS_Y_OFFSET == 0,
+               "MoInk A0 frame must not be padded");
 _Static_assert((EPD_PHYS_X_OFFSET % 4) == 0,
-               "JD79665 image offset must be byte aligned");
+               "A0 image offset must be byte aligned");
 
 /* --------------------------------------------------------------- pinout ---- */
 /* As wired on this board. */
@@ -60,7 +53,7 @@ _Static_assert((EPD_PHYS_X_OFFSET % 4) == 0,
 /* Match the proven MoInk A0 timing: use a conservative 4 MHz SPI clock. */
 #define EPD_SPI_HOST         SPI2_HOST
 #define EPD_SPI_HZ           (4 * 1000 * 1000)
-#define EPD_SPI_MAX_XFER     EPD_PHYS_FRAME_BYTES
+#define EPD_SPI_MAX_XFER     4096
 
 /* ---------------------------------------------------------------- colour --- */
 /* 2-bit codes are defined by the panel; do not permute without a visual test. */
@@ -70,7 +63,7 @@ _Static_assert((EPD_PHYS_X_OFFSET % 4) == 0,
 #define EPD_COLOR_RED        0x03u
 
 /* ------------------------------------------------------------- pin levels -- */
-/* JD79665 BUSY is active low: HIGH == ready, LOW == busy. */
+/* MoInk A0 BUSY is active low: HIGH == ready, LOW == busy. */
 #define EPD_BUSY_READY_LEVEL 1
 
 /* Generous: a full four-colour refresh on this panel takes seconds. */
