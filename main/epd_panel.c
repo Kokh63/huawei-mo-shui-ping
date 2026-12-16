@@ -212,17 +212,31 @@ esp_err_t epd_data_stop(bool *data_flag)
 
 static esp_err_t write_cmd(uint8_t cmd);
 
+static uint8_t reverse_moink_pixel_pairs(uint8_t value)
+{
+    return (uint8_t)(((value & 0x03u) << 6) |
+                     ((value & 0x0Cu) << 2) |
+                     ((value & 0x30u) >> 2) |
+                     ((value & 0xC0u) >> 6));
+}
+
+static void reverse_moink_a0_row(uint8_t *row, size_t byte_count)
+{
+    for (size_t left = 0, right = byte_count; left < right;) {
+        --right;
+        const uint8_t first = row[left];
+        const uint8_t last = row[right];
+        row[left] = reverse_moink_pixel_pairs(last);
+        row[right] = reverse_moink_pixel_pairs(first);
+        ++left;
+    }
+}
+
 static void pack_moink_a0_row(int logical, uint8_t *out)
 {
     const int row = logical - s_strip_y0;
-    const uint8_t *src = s_strip[row];
-    for (int i = 0; i < EPD_BYTES_PER_LINE; ++i) {
-        const uint8_t value = src[EPD_BYTES_PER_LINE - 1 - i];
-        out[i] = (uint8_t)(((value & 0x03u) << 6) |
-                           ((value & 0x0Cu) << 2) |
-                           ((value & 0x30u) >> 2) |
-                           ((value & 0xC0u) >> 6));
-    }
+    memcpy(out, s_strip[row], EPD_BYTES_PER_LINE);
+    reverse_moink_a0_row(out, EPD_BYTES_PER_LINE);
 }
 
 uint32_t epd_clock_hz(void) { return s_clock_hz; }
@@ -824,6 +838,8 @@ static esp_err_t epd_update_bw_region(const display_rect_t *rect,
     for (int row = 0; row < rect->height; ++row) {
         err = render_row(ctx, rect->y + row, line);
         if (err != ESP_OK) break;
+        /* Row windows use the controller's reversed byte/pixel order too. */
+        reverse_moink_a0_row(line, (size_t)rect->width / 4u);
         err = epd_set_visible_row(rect, rect->y + row);
         if (err == ESP_OK) err = write_cmd(CMD_DTM);
         if (err != ESP_OK) break;
@@ -983,13 +999,8 @@ esp_err_t epd_write_line(int y, const uint8_t *line192)
         return ESP_ERR_INVALID_ARG;
     }
     uint8_t row[EPD_BYTES_PER_LINE];
-    for (int i = 0; i < EPD_BYTES_PER_LINE; ++i) {
-        const uint8_t value = line192[EPD_BYTES_PER_LINE - 1 - i];
-        row[i] = (uint8_t)(((value & 0x03u) << 6) |
-                           ((value & 0x0Cu) << 2) |
-                           ((value & 0x30u) >> 2) |
-                           ((value & 0xC0u) >> 6));
-    }
+    memcpy(row, line192, sizeof(row));
+    reverse_moink_a0_row(row, sizeof(row));
     const uint16_t gate = (uint16_t)physical_row(y);
     uint8_t w[9] = {0x00, 0x00,
                     (EPD_WIDTH - 1) >> 8, (EPD_WIDTH - 1) & 0xFF,

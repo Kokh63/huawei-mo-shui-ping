@@ -38,6 +38,8 @@
 | FPC / PCB | [立创开源硬件：3.98 寸四色墨水屏日历相框](https://oshwhub.com/an_ye/project_wgvyuprv) |
 | 结构件 | [MakerWorld：4 寸彩色墨水屏日历相框·华为](https://makerworld.com.cn/zh/models/3014683-4cun-cai-se-mo-shui-ping-ri-li-xiang-kuang-hua-wei#profileId-3541528) |
 
+接线参考：[ESP32-C3 与墨水屏接线图](docs/wiring.md)。
+
 
 ## 目录结构
 
