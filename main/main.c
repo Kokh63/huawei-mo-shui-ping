@@ -1138,8 +1138,9 @@ static void enter_deep_sleep(uint32_t duration_sec)
     gpio_set_level(GPIO_STATUS_LED, 1);
     gpio_set_direction(GPIO_WAKE_BUTTON, GPIO_MODE_INPUT);
     gpio_set_pull_mode(GPIO_WAKE_BUTTON, GPIO_PULLUP_ONLY);
-    esp_err_t err = gpio_wakeup_enable(GPIO_WAKE_BUTTON, GPIO_INTR_LOW_LEVEL);
-    if (err == ESP_OK) err = esp_sleep_enable_gpio_wakeup();
+    const uint64_t wakeup_gpio_mask = 1ULL << GPIO_WAKE_BUTTON;
+    esp_err_t err = esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown(
+        wakeup_gpio_mask, ESP_GPIO_WAKEUP_GPIO_LOW);
     if (err == ESP_OK && duration_sec != 0) {
         err = esp_sleep_enable_timer_wakeup((uint64_t)duration_sec * 1000000ULL);
     }
