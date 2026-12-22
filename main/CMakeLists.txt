@@ -35,4 +35,5 @@ idf_component_register(
     REQUIRES nvs_flash esp_wifi esp_event esp_netif esp_http_client esp_http_server esp-tls esp_rom
         esp_driver_uart esp_driver_gpio esp_driver_spi spi_flash
         esp_driver_usb_serial_jtag
+    PRIV_REQUIRES esp_timer
 )
