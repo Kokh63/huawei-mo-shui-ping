@@ -26,6 +26,7 @@ void refresh_queue_begin_full(refresh_queue_t *queue);
 bool refresh_queue_superseded(refresh_queue_t *queue);
 /* A cancelled render leaves the pending request busy and preserves the last result. */
 void refresh_queue_finish(refresh_queue_t *queue, bool attempted, bool success);
+/* Either output may be NULL when the caller does not need it. */
 void refresh_queue_status(refresh_queue_t *queue, bool *busy, bool *failed);
 
 #endif

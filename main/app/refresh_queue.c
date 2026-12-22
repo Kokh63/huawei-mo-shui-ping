@@ -121,7 +121,7 @@ void refresh_queue_finish(refresh_queue_t *queue, bool attempted, bool success)
 void refresh_queue_status(refresh_queue_t *queue, bool *busy, bool *failed)
 {
     REFRESH_LOCK();
-    *busy = queue && (queue->active || queue->pending.reason_mask != 0);
-    *failed = queue && queue->failed;
+    if (busy) *busy = queue && (queue->active || queue->pending.reason_mask != 0);
+    if (failed) *failed = queue && queue->failed;
     REFRESH_UNLOCK();
 }
