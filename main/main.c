@@ -91,7 +91,8 @@ static volatile bool s_weather_request_inflight;
 static volatile bool s_weather_attempt_finished;
 static volatile bool s_weather_attempt_succeeded;
 static uint32_t s_weather_wait_ms;
-static esp_sleep_wakeup_cause_t s_boot_wakeup_cause;
+static uint32_t s_boot_wakeup_causes;
+static bool s_boot_from_deep_sleep;
 
 #define POWER_RTC_MAGIC 0x45504450u
 #define GPIO_WAKE_BUTTON GPIO_NUM_1
@@ -301,7 +302,7 @@ void app_main(void)
     /* Load persistent configuration before starting the diagnostic console. */
     app_state_init(&s_app_state, 0);
     (void)nvs_store_load(&s_app_state.config);
-    s_boot_wakeup_cause = esp_sleep_get_wakeup_cause();
+    s_boot_wakeup_causes = esp_sleep_get_wakeup_causes();
     s_boot_from_deep_sleep = s_power_rtc_magic == POWER_RTC_MAGIC &&
                              s_deep_sleep_pending;
     if (s_power_rtc_magic != POWER_RTC_MAGIC || !s_deep_sleep_pending) {
@@ -311,13 +312,13 @@ void app_main(void)
         s_weather_retry_pending = false;
         s_weather_due_pending = false;
         s_power_rtc_magic = POWER_RTC_MAGIC;
-    } else if (s_boot_wakeup_cause == ESP_SLEEP_WAKEUP_TIMER) {
+    } else if (s_boot_wakeup_causes & (1u << ESP_SLEEP_WAKEUP_TIMER)) {
         s_photo_elapsed_sec += s_deep_sleep_duration_sec;
         s_weather_elapsed_sec += s_deep_sleep_duration_sec;
         if (s_weather_retry_pending) {
             s_weather_retry_elapsed_sec += s_deep_sleep_duration_sec;
         }
-    } else if (s_boot_wakeup_cause == ESP_SLEEP_WAKEUP_GPIO) {
+    } else if (s_boot_wakeup_causes & (1u << ESP_SLEEP_WAKEUP_GPIO)) {
         s_photo_elapsed_sec = 0;
         s_weather_elapsed_sec = 0;
         s_weather_retry_elapsed_sec = 0;
@@ -1184,7 +1185,8 @@ static void power_task(void *arg)
     }
     uint8_t previous_mode = config.home_mode;
     mark_user_activity();
-    if (s_boot_from_deep_sleep && s_boot_wakeup_cause == ESP_SLEEP_WAKEUP_TIMER) {
+    if (s_boot_from_deep_sleep &&
+        (s_boot_wakeup_causes & (1u << ESP_SLEEP_WAKEUP_TIMER))) {
         taskENTER_CRITICAL(&s_activity_mux);
         s_last_activity_ms -= (uint64_t)config.idle_sleep_sec * 1000u;
         taskEXIT_CRITICAL(&s_activity_mux);
