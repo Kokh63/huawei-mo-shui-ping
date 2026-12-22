@@ -68,11 +68,11 @@ void nvs_store_config_defaults(nvs_store_config_t *config)
     strcpy(config->timezone, "Asia/Shanghai");
     strcpy(config->today_plan, "无");
     config->home_mode = NVS_STORE_MODE_CALENDAR;
-    config->fast_calendar_clock = 1;
-    config->fast_clock_page = 1;
-    config->clock_enabled = 1;
     config->auto_refresh_interval_sec = NVS_STORE_DEFAULT_REFRESH_SEC;
     config->wifi_tx_power_qdbm = NVS_STORE_DEFAULT_WIFI_TX_QDBM;
+    config->photo_interval_sec = NVS_STORE_DEFAULT_PHOTO_INTERVAL_SEC;
+    config->weather_interval_sec = NVS_STORE_DEFAULT_WEATHER_INTERVAL_SEC;
+    config->idle_sleep_sec = NVS_STORE_DEFAULT_IDLE_SLEEP_SEC;
 }
 
 bool nvs_store_config_is_valid(const nvs_store_config_t *config)
@@ -83,12 +83,17 @@ bool nvs_store_config_is_valid(const nvs_store_config_t *config)
         !utf8_text_ok(config->today_plan, NVS_STORE_TODAY_PLAN_MAX)) {
         return false;
     }
-    if (config->rotation > 3 || config->home_mode > NVS_STORE_MODE_CLOCK ||
+    if (config->rotation > 3 || config->home_mode > NVS_STORE_MODE_PHOTO ||
         config->current_photo_slot >= 4 ||
-        config->experimental_color_gray > 1 || config->fast_calendar_clock > 1 ||
-        config->clock_enabled > 1 || config->clock_seconds > 1 || config->fast_clock_page > 1 ||
-        (config->clock_seconds && (!config->fast_calendar_clock || !config->clock_enabled)) ||
+        config->experimental_color_gray > 1 ||
         config->auto_refresh_interval_sec < NVS_STORE_MIN_REFRESH_SEC ||
+        (config->photo_interval_sec != 0 &&
+         (config->photo_interval_sec < NVS_STORE_MIN_SCHEDULE_SEC ||
+          config->photo_interval_sec > NVS_STORE_MAX_SCHEDULE_SEC)) ||
+        config->weather_interval_sec < NVS_STORE_MIN_SCHEDULE_SEC ||
+        config->weather_interval_sec > NVS_STORE_MAX_SCHEDULE_SEC ||
+        config->idle_sleep_sec < NVS_STORE_MIN_SCHEDULE_SEC ||
+        config->idle_sleep_sec > NVS_STORE_MAX_SCHEDULE_SEC ||
         config->wifi_tx_power_qdbm > NVS_STORE_DEFAULT_WIFI_TX_QDBM) {
         return false;
     }
@@ -109,18 +114,24 @@ bool nvs_store_config_normalize(nvs_store_config_t *config)
     config->timezone[NVS_STORE_TIMEZONE_MAX] = '\0';
     config->today_plan[NVS_STORE_TODAY_PLAN_MAX] = '\0';
     if (config->rotation > 3) config->rotation = 0;
-    if (config->home_mode > NVS_STORE_MODE_CLOCK) config->home_mode = NVS_STORE_MODE_CALENDAR;
+    if (config->home_mode > NVS_STORE_MODE_PHOTO) config->home_mode = NVS_STORE_MODE_CALENDAR;
     if (config->experimental_color_gray > 1) config->experimental_color_gray = 0;
-    if (config->fast_calendar_clock > 1) config->fast_calendar_clock = 1;
-    if (config->fast_clock_page > 1) config->fast_clock_page = 1;
-    if (config->clock_enabled > 1) config->clock_enabled = 1;
-    if (config->clock_seconds > 1) config->clock_seconds = 0;
-    if (config->clock_seconds && (!config->fast_calendar_clock || !config->clock_enabled)) {
-        config->clock_seconds = 0;
-    }
     if (config->current_photo_slot >= 4) config->current_photo_slot = 0;
     if (config->auto_refresh_interval_sec < NVS_STORE_MIN_REFRESH_SEC) {
         config->auto_refresh_interval_sec = NVS_STORE_MIN_REFRESH_SEC;
+    }
+    if (config->photo_interval_sec != 0 &&
+        (config->photo_interval_sec < NVS_STORE_MIN_SCHEDULE_SEC ||
+         config->photo_interval_sec > NVS_STORE_MAX_SCHEDULE_SEC)) {
+        config->photo_interval_sec = NVS_STORE_DEFAULT_PHOTO_INTERVAL_SEC;
+    }
+    if (config->weather_interval_sec < NVS_STORE_MIN_SCHEDULE_SEC ||
+        config->weather_interval_sec > NVS_STORE_MAX_SCHEDULE_SEC) {
+        config->weather_interval_sec = NVS_STORE_DEFAULT_WEATHER_INTERVAL_SEC;
+    }
+    if (config->idle_sleep_sec < NVS_STORE_MIN_SCHEDULE_SEC ||
+        config->idle_sleep_sec > NVS_STORE_MAX_SCHEDULE_SEC) {
+        config->idle_sleep_sec = NVS_STORE_DEFAULT_IDLE_SLEEP_SEC;
     }
     if (config->wifi_tx_power_qdbm > NVS_STORE_DEFAULT_WIFI_TX_QDBM) {
         config->wifi_tx_power_qdbm = NVS_STORE_DEFAULT_WIFI_TX_QDBM;
@@ -166,13 +177,13 @@ esp_err_t nvs_store_load(nvs_store_config_t *config)
     nvs_get_u8(handle, "wifi_tx_qdbm", &config->wifi_tx_power_qdbm);
     nvs_get_u8(handle, "ble_tx_level", &config->ble_tx_power_level);
     nvs_get_u8(handle, "color_gray", &config->experimental_color_gray);
-    /* Old releases also wrote the disabled default when saving unrelated settings. */
-    nvs_get_u8(handle, "clock_fast_v2", &config->fast_calendar_clock);
-    nvs_get_u8(handle, "clock_enabled", &config->clock_enabled);
-    nvs_get_u8(handle, "clock_seconds", &config->clock_seconds);
-    nvs_get_u8(handle, "fast_clock_page", &config->fast_clock_page);
+    nvs_get_u32(handle, "photo_sec", &config->photo_interval_sec);
+    nvs_get_u32(handle, "weather_sec", &config->weather_interval_sec);
+    nvs_get_u32(handle, "idle_sleep_sec", &config->idle_sleep_sec);
+    const bool migrate_mode = config->home_mode > NVS_STORE_MODE_PHOTO;
     nvs_close(handle);
-    return nvs_store_config_normalize(config) ? ESP_OK : ESP_ERR_INVALID_STATE;
+    if (!nvs_store_config_normalize(config)) return ESP_ERR_INVALID_STATE;
+    return migrate_mode ? nvs_store_save(config) : ESP_OK;
 }
 
 esp_err_t nvs_store_save(const nvs_store_config_t *config)
@@ -195,10 +206,9 @@ esp_err_t nvs_store_save(const nvs_store_config_t *config)
     if ((err = nvs_set_u8(handle, "wifi_tx_qdbm", config->wifi_tx_power_qdbm)) != ESP_OK) goto done;
     if ((err = nvs_set_u8(handle, "ble_tx_level", config->ble_tx_power_level)) != ESP_OK) goto done;
     if ((err = nvs_set_u8(handle, "color_gray", config->experimental_color_gray)) != ESP_OK) goto done;
-    if ((err = nvs_set_u8(handle, "clock_fast_v2", config->fast_calendar_clock)) != ESP_OK) goto done;
-    if ((err = nvs_set_u8(handle, "clock_enabled", config->clock_enabled)) != ESP_OK) goto done;
-    if ((err = nvs_set_u8(handle, "clock_seconds", config->clock_seconds)) != ESP_OK) goto done;
-    if ((err = nvs_set_u8(handle, "fast_clock_page", config->fast_clock_page)) != ESP_OK) goto done;
+    if ((err = nvs_set_u32(handle, "photo_sec", config->photo_interval_sec)) != ESP_OK) goto done;
+    if ((err = nvs_set_u32(handle, "weather_sec", config->weather_interval_sec)) != ESP_OK) goto done;
+    if ((err = nvs_set_u32(handle, "idle_sleep_sec", config->idle_sleep_sec)) != ESP_OK) goto done;
     err = nvs_commit(handle);
 done:
     nvs_close(handle);

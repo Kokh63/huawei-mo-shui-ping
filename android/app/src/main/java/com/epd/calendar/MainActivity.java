@@ -59,9 +59,7 @@ import java.util.function.Consumer;
 public final class MainActivity extends Activity {
     private static final int PERMISSION_BLE = 10, ENABLE_BT = 11, PICK_IMAGE = 12, PERMISSION_LOCATION = 13;
     private static final String[] TABS = {"设备", "相册", "配网"};
-    private static final String[] MODES = {"日历", "相框", "日历+时间", "时钟页"};
-    private static final String[] MODES_WITH_STATUS = {"日历", "相框", "日历+时间", "状态页"};
-    private static final String[] LEGACY_MODES = {"日历", "相框", "日历+相框", "状态页"};
+    private static final String[] MODES = {"日历", "相框"};
     private static final String[] ANGLES = {"0°", "90°", "180°", "270°"};
     private static final int TEXT = InputType.TYPE_CLASS_TEXT;
 
@@ -82,7 +80,7 @@ public final class MainActivity extends Activity {
     private PendingPhoto pendingFile;
     private PhotoTransfer.Job pending;
     private Protocol.Info info;
-    private boolean clockPageInfo; // negotiated by deviceWorker on each connection
+    private Protocol.Schedules schedules;
     private int tab;
     private ScrollView scroll;
     private LinearLayout root;
@@ -128,7 +126,8 @@ public final class MainActivity extends Activity {
 
     private interface IoTask<T> { T run() throws Exception; }
     private interface Form { void save(String[] values); }
-    private record Refresh(Protocol.Info info, String message) {}
+    private record DeviceStatus(Protocol.Info info, Protocol.Schedules schedules) {}
+    private record Refresh(Protocol.Info info, Protocol.Schedules schedules, String message) {}
     private record WifiScanUpdate(int id, List<Protocol.WifiNetwork> results) {}
 
     @Override protected void onCreate(Bundle savedInstanceState) {
@@ -390,35 +389,9 @@ public final class MainActivity extends Activity {
         card = views.card(content, "显示设置");
         note(card, "显示模式");
         views.gap(card, 6);
-        String[] modes = MODES;
-        if (info != null && !info.clockPageSupported()) {
-            modes = info.displayExperimentsSupported() ? MODES_WITH_STATUS : LEGACY_MODES;
-        }
-        choices(card, modes, info == null ? -1 : info.mode(), canSend(), mode -> {
+        choices(card, MODES, info == null ? -1 : info.mode(), canSend(), mode -> {
             if (mode != info.mode()) send(Protocol.SET_MODE, one(mode), "显示模式已更新");
         });
-        if (info != null && info.displayExperimentsSupported() && info.mode() == 2) {
-            views.gap(card, 12);
-            note(card, "日历时钟");
-            views.gap(card, 5);
-            secondary(card, info.clockEnabled() ? "关闭时钟显示" : "显示时钟", canSend(),
-                    () -> saveDisplayOptions(info.experimentalColorGray(), info.fastCalendarClock(),
-                            !info.clockEnabled(), false));
-            views.gap(card, 6);
-            secondary(card, info.clockSeconds() ? "关闭秒显示" : "显示秒",
-                    canSend() && info.clockEnabled() && info.fastCalendarClock(),
-                    () -> saveDisplayOptions(info.experimentalColorGray(), info.fastCalendarClock(),
-                            info.clockEnabled(), !info.clockSeconds()));
-            views.gap(card, 6);
-            secondary(card, info.fastCalendarClock() ? "关闭局部黑白快刷" : "开启局部黑白快刷",
-                    canSend(), () -> saveDisplayOptions(info.experimentalColorGray(),
-                            !info.fastCalendarClock(), info.clockEnabled(), false));
-        } else if (info != null && info.clockPageSupported() && info.mode() == 3) {
-            views.gap(card, 12);
-            secondary(card, info.fastClockPage() ? "关闭局部黑白快刷" : "开启局部黑白快刷",
-                    canSend(), () -> send(Protocol.SET_CLOCK_PAGE_REFRESH,
-                            one(info.fastClockPage() ? 0 : 1), "时钟页刷新设置已保存"));
-        }
         views.gap(card, 12);
         note(card, "屏幕方向");
         views.gap(card, 6);
@@ -429,6 +402,20 @@ public final class MainActivity extends Activity {
         if (info != null) views.details(card, "自动刷新间隔", formatInterval(info.refreshSeconds()));
         secondary(card, "刷新墨屏", canSend(), () -> send(Protocol.REFRESH, Protocol.EMPTY, "刷新请求已受理"));
         showEpdStatus(card);
+
+        views.gap(content, 12);
+        card = views.card(content, "自动任务与休眠");
+        if (info == null) {
+            note(card, "连接设备后可查看和修改任务间隔。");
+        } else if (schedules == null) {
+            note(card, "当前设备固件不支持间隔设置。");
+        } else {
+            note(card, "单位：分钟；相册切图设为 0 可关闭。有效范围为 1–1440 分钟。");
+            scheduleInput(card, "相册自动切图", 0, schedules.photoSeconds());
+            scheduleInput(card, "日历天气更新", 1, schedules.weatherSeconds());
+            scheduleInput(card, "无操作后深睡", 2, schedules.idleSleepSeconds());
+        }
+
         views.gap(content, 12);
         card = views.card(content, "日历设置");
         if (info != null) {
@@ -468,6 +455,43 @@ public final class MainActivity extends Activity {
         return seconds % 60 == 0 ? seconds / 60 + " 分钟" : seconds + " 秒";
     }
 
+    private void scheduleInput(LinearLayout card, String label, int kind, long seconds) {
+        views.gap(card, 7);
+        note(card, label);
+        LinearLayout row = views.row();
+        EditText minutes = views.field(kind == 0 ? "分钟（0 关闭）" : "分钟",
+                Long.toString(seconds / 60), InputType.TYPE_CLASS_NUMBER);
+        row.addView(minutes, new LinearLayout.LayoutParams(0, -2, 1));
+        views.gap(row, 7);
+        row.addView(views.button("保存", true, false, canSend(),
+                () -> saveSchedule(kind, minutes)), new LinearLayout.LayoutParams(views.dp(76), -2));
+        card.addView(row, -1, -2);
+    }
+
+    private void saveSchedule(int kind, EditText editor) {
+        final long minutes;
+        try {
+            String value = editor.getText().toString().trim();
+            if (value.isEmpty()) throw new NumberFormatException();
+            minutes = Long.parseLong(value);
+            if (minutes < 0 || minutes > 1440 ||
+                    (minutes == 0 && kind != 0)) throw new NumberFormatException();
+        } catch (NumberFormatException error) {
+            notice(kind == 0 ? "相册间隔须为 0 或 1–1440 分钟"
+                    : "间隔须为 1–1440 分钟", true);
+            render();
+            return;
+        }
+        final long seconds = minutes * 60;
+        submit("正在保存间隔…", () -> {
+            long saved = Integer.toUnsignedLong(Protocol.read(
+                    link.exchange(Protocol.SET_SCHEDULE, Protocol.schedule(kind, seconds)),
+                    4).getInt());
+            if (saved != seconds) throw new IOException("设备返回的间隔与请求不一致");
+            return refreshAfter("间隔已保存");
+        }, this::showRefresh);
+    }
+
     private void albumPage() {
         LinearLayout card = views.card(content, "照片槽位");
         String[] slots = {"槽位 1", "槽位 2", "槽位 3", "槽位 4"};
@@ -491,8 +515,7 @@ public final class MainActivity extends Activity {
             views.gap(card, 8);
             secondary(card, info.experimentalColorGray() ? "关闭彩色灰阶" : "开启彩色灰阶",
                     canSend() && pending == null && !uploading,
-                    () -> saveDisplayOptions(!info.experimentalColorGray(),
-                            info.fastCalendarClock(), info.clockEnabled(), info.clockSeconds()));
+                    () -> saveDisplayOptions(!info.experimentalColorGray()));
             if (info.experimentalColorGray()) {
                 note(card, "用 1×1 像素和 16 档配方处理。重新上传照片后生效，墨屏需要多轮刷新。");
             }
@@ -913,21 +936,15 @@ public final class MainActivity extends Activity {
         stopScan();
         submit("正在连接墨屏…", () -> {
             link.connect(device);
-            clockPageInfo = true;
             try {
-                try {
-                    return readInfo();
-                } catch (Protocol.DeviceError error) {
-                    if (error.status != Protocol.INVALID && error.status != Protocol.NOT_SUPPORTED) throw error;
-                    clockPageInfo = false;
-                    return readInfo();
-                }
+                return readDeviceStatus();
             } catch (Exception error) {
                 link.disconnect();
                 throw error;
             }
         }, details -> {
-            assignInfo(details);
+            assignInfo(details.info());
+            assignSchedules(details.schedules());
             devices.clear();
             notice("已连接 EPD-Calendar", false);
         });
@@ -937,23 +954,34 @@ public final class MainActivity extends Activity {
         stopWifiPoll();
         link.disconnect();
         assignInfo(null);
+        assignSchedules(null);
         notice("已断开连接", false);
         render();
     }
 
     private void refreshInfo() {
-        if (canSend()) submit("正在读取设备状态…", this::readInfo, details -> {
-            assignInfo(details);
+        if (canSend()) submit("正在读取设备状态…", this::readDeviceStatus, details -> {
+            assignInfo(details.info());
+            assignSchedules(details.schedules());
             notice("设备状态已更新", false);
         });
     }
 
-    private Protocol.Info readInfo() throws IOException, InterruptedException {
-        return Protocol.info(link.exchange(Protocol.GET_INFO, infoRequest()));
+    private DeviceStatus readDeviceStatus() throws IOException, InterruptedException {
+        return new DeviceStatus(readInfo(), readSchedulesOptional());
     }
 
-    private byte[] infoRequest() {
-        return clockPageInfo ? Protocol.CLOCK_PAGE_INFO : Protocol.EMPTY;
+    private Protocol.Info readInfo() throws IOException, InterruptedException {
+        return Protocol.info(link.exchange(Protocol.GET_INFO, Protocol.EMPTY));
+    }
+
+    private Protocol.Schedules readSchedulesOptional() throws IOException, InterruptedException {
+        try {
+            return Protocol.schedules(link.exchange(Protocol.GET_SCHEDULES, Protocol.EMPTY));
+        } catch (Protocol.DeviceError error) {
+            if (error.status == Protocol.INVALID || error.status == Protocol.NOT_SUPPORTED) return null;
+            throw error;
+        }
     }
 
     private void assignInfo(Protocol.Info details) {
@@ -961,6 +989,7 @@ public final class MainActivity extends Activity {
         boolean previousR39 = info != null && info.experimentalColorGray();
         info = details;
         if (details == null) {
+            schedules = null;
             cancelPhoneLocation();
             resetWifiScan();
             wifiNetworks = Collections.emptyList();
@@ -978,6 +1007,10 @@ public final class MainActivity extends Activity {
         scheduleStatusPoll();
     }
 
+    private void assignSchedules(Protocol.Schedules details) {
+        schedules = details;
+    }
+
     private int targetRotation() { return info == null ? 0 : info.rotation(); }
 
     private void send(int command, byte[] payload, String success) {
@@ -988,11 +1021,10 @@ public final class MainActivity extends Activity {
         }, this::showRefresh);
     }
 
-    private void saveDisplayOptions(boolean colorGray, boolean fastClock,
-                                    boolean clockEnabled, boolean clockSeconds) {
+    private void saveDisplayOptions(boolean colorGray) {
         try {
             send(Protocol.SET_DISPLAY_EXPERIMENTS,
-                    Protocol.displayExperiments(colorGray, fastClock, clockEnabled, clockSeconds),
+                    Protocol.displayExperiments(colorGray),
                     "显示设置已保存");
         } catch (IllegalArgumentException error) {
             notice(error.getMessage(), true);
@@ -1002,14 +1034,18 @@ public final class MainActivity extends Activity {
 
     private Refresh refreshAfter(String message) throws InterruptedException {
         try {
-            return new Refresh(Protocol.info(link.exchangeOnce(Protocol.GET_INFO, infoRequest())), message);
+            Protocol.Info updated = Protocol.info(link.exchangeOnce(Protocol.GET_INFO, Protocol.EMPTY));
+            return new Refresh(updated, readSchedulesOptional(), message);
         } catch (IOException error) {
-            return new Refresh(null, message + "。请重新读取设备状态。");
+            return new Refresh(null, null, message + "。请重新读取设备状态。");
         }
     }
 
     private void showRefresh(Refresh result) {
-        if (result.info() != null || !link.isReady()) assignInfo(result.info());
+        if (result.info() != null || !link.isReady()) {
+            assignInfo(result.info());
+            assignSchedules(result.schedules());
+        }
         notice(result.message(), false);
     }
 
@@ -1107,7 +1143,7 @@ public final class MainActivity extends Activity {
         deviceWorker.execute(() -> {
             Protocol.Info result;
             try {
-                result = Protocol.info(link.exchangeOnce(Protocol.GET_INFO, infoRequest()));
+                result = Protocol.info(link.exchangeOnce(Protocol.GET_INFO, Protocol.EMPTY));
             } catch (Exception ignored) {
                 result = null;
             }
@@ -1486,7 +1522,7 @@ public final class MainActivity extends Activity {
                 }
                 pendingFile.clear();
                 return sameDevice ? refreshAfter("待上传照片已清除")
-                        : new Refresh(null, "手机上的待上传照片已清除");
+                        : new Refresh(null, null, "手机上的待上传照片已清除");
             }, result -> {
                 pending = null;
                 pendingPreview = null;

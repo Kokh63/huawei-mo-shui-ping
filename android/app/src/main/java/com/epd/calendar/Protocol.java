@@ -19,7 +19,7 @@ final class Protocol {
     static final int PHOTO_ABORT = 0x0d, SET_TODAY_PLAN = 0x0e;
     static final int WIFI_SCAN_START = 0x0f, WIFI_SCAN_READ = 0x10, SET_QWEATHER = 0x12;
     static final int SET_DISPLAY_EXPERIMENTS = 0x13;
-    static final int SET_CLOCK_PAGE_REFRESH = 0x14;
+    static final int GET_SCHEDULES = 0x15, SET_SCHEDULE = 0x16;
     static final int INVALID = 0x01, STATE_ERROR = 0x03, NOT_SUPPORTED = 0x04;
     static final int BUSY = 0x05;
     static final int SCAN_RUNNING = 0, SCAN_READY = 1, SCAN_FAILED = 2;
@@ -27,7 +27,6 @@ final class Protocol {
     static final int FRAME_OVERHEAD = 10;
     static final int MAX_PAYLOAD = 1024;
     static final byte[] EMPTY = new byte[0];
-    static final byte[] CLOCK_PAGE_INFO = {1};
 
     static class DeviceError extends IOException {
         final int status;
@@ -62,6 +61,7 @@ final class Protocol {
     }
 
     record WifiScanPage(int state, int total, List<WifiNetwork> networks) {}
+    record Schedules(long photoSeconds, long weatherSeconds, long idleSleepSeconds) {}
 
     record Info(int mode, int rotation, int slot, int flags, int settings, long refreshSeconds,
                 int latitudeE7, int longitudeE7, int temperatureC10, String timezone,
@@ -76,11 +76,6 @@ final class Protocol {
         boolean refreshFailed() { return refreshStatusSupported() && (flags & 128) != 0; }
         boolean displayExperimentsSupported() { return settings >= 0; }
         boolean experimentalColorGray() { return displayExperimentsSupported() && (settings & 1) != 0; }
-        boolean fastCalendarClock() { return displayExperimentsSupported() && (settings & 2) != 0; }
-        boolean clockEnabled() { return displayExperimentsSupported() && (settings & 4) != 0; }
-        boolean clockSeconds() { return displayExperimentsSupported() && (settings & 8) != 0; }
-        boolean clockPageSupported() { return displayExperimentsSupported() && (settings & 0x10) != 0; }
-        boolean fastClockPage() { return clockPageSupported() && (settings & 0x20) != 0; }
     }
 
     static ByteBuffer bytes(int length) {
@@ -185,17 +180,38 @@ final class Protocol {
             int offset = in.getInt();
             int settings = in.hasRemaining() ? in.get() & 0xff : -1;
             if (mode > 3 || rotation > 3 || slot > 3 || in.hasRemaining() ||
-                    (settings >= 0 && ((settings & 0xc0) != 0 || (settings & 0x30) == 0x20 ||
-                    ((settings & 8) != 0 && (settings & 6) != 6))) ||
                     (active && (uploadSlot > 3 || !PhotoCodec.validLength(total)
                     || offset < 0 || offset > total))) {
                 throw new IOException("设备返回了无效的配置");
             }
+            if (mode > 1) mode = 0;
+            if (settings >= 0) settings &= 1;
             return new Info(mode, rotation, slot, flags, settings, interval, lat, lon, temp,
                     timezone, plan, active, uploadSlot, uploadId, offset);
         } catch (java.nio.BufferUnderflowException e) {
             throw new IOException("设备返回的状态不完整", e);
         }
+    }
+
+    static Schedules schedules(byte[] data) throws IOException {
+        ByteBuffer in = read(data, 12);
+        long photo = Integer.toUnsignedLong(in.getInt());
+        long weather = Integer.toUnsignedLong(in.getInt());
+        long sleep = Integer.toUnsignedLong(in.getInt());
+        if ((photo != 0 && (photo < 60 || photo > 86_400)) ||
+                weather < 60 || weather > 86_400 ||
+                sleep < 60 || sleep > 86_400) {
+            throw new IOException("设备返回了超出范围的任务间隔");
+        }
+        return new Schedules(photo, weather, sleep);
+    }
+
+    static byte[] schedule(int kind, long seconds) {
+        if (kind < 0 || kind > 2 || seconds < 0 || seconds > 86_400 ||
+                (seconds != 0 && seconds < 60) || (kind != 0 && seconds == 0)) {
+            throw new IllegalArgumentException("间隔须为 1–1440 分钟；相册切图可设 0 关闭");
+        }
+        return bytes(5).put((byte) kind).putInt((int) seconds).array();
     }
 
     private static String getString(ByteBuffer data) {
@@ -275,13 +291,8 @@ final class Protocol {
         return text.getBytes(StandardCharsets.US_ASCII);
     }
 
-    static byte[] displayExperiments(boolean colorGray, boolean fastClock,
-                                     boolean clockEnabled, boolean seconds) {
-        if (seconds && (!clockEnabled || !fastClock)) {
-            throw new IllegalArgumentException("显示秒需要开启时钟和局部黑白快刷");
-        }
-        return new byte[]{(byte)(colorGray ? 1 : 0), (byte)(fastClock ? 1 : 0),
-                (byte)(clockEnabled ? 1 : 0), (byte)(seconds ? 1 : 0)};
+    static byte[] displayExperiments(boolean colorGray) {
+        return new byte[]{(byte)(colorGray ? 1 : 0), 0, 0, 0};
     }
 
     static byte[] qweatherCredentials(String hostInput, String keyInput) {

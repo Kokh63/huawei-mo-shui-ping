@@ -39,6 +39,8 @@ typedef enum {
 /* Optional experimental controls are deliberately kept outside stable BLE v1. */
 #define BLE_CMD_SET_DISPLAY_EXPERIMENTS 0x13u
 #define BLE_CMD_SET_CLOCK_PAGE_REFRESH 0x14u
+#define BLE_CMD_GET_SCHEDULES 0x15u
+#define BLE_CMD_SET_SCHEDULE 0x16u
 
 /* Notify response type is request type | BLE_PROTO_RESPONSE_BIT. */
 #define BLE_PROTO_RESPONSE_BIT 0x80u

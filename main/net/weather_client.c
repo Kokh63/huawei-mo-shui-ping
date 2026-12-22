@@ -30,16 +30,6 @@ void weather_client_set_location(weather_client_t *client, int32_t latitude_e7,
     client->last_failure_unix = 0;
 }
 
-bool weather_client_due(const weather_client_t *client, uint64_t now_unix)
-{
-    if (!client || (client->latitude_e7 == 0 && client->longitude_e7 == 0)) return false;
-    if (client->last_failure_unix != 0 && now_unix >= client->last_failure_unix) {
-        return now_unix - client->last_failure_unix >= WEATHER_RETRY_INTERVAL_SEC;
-    }
-    return !client->last.valid || now_unix < client->last.updated_unix ||
-           now_unix - client->last.updated_unix >= WEATHER_UPDATE_INTERVAL_SEC;
-}
-
 const weather_data_t *weather_client_data(const weather_client_t *client)
 {
     return client ? &client->last : NULL;

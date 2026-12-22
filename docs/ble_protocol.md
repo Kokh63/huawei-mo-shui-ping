@@ -1,8 +1,10 @@
-# BLE 控制协议 v1
+# HTTP 命令帧与旧 BLE 协议 v1
 
-本文是固件与微信小程序的接口契约。协议核心实现在 `main/ble/ble_protocol.c`、命令在 `main/ble/ble_commands.c`，BLE 服务在 `main/ble/ble_service.cpp`。
+本文记录设备命令帧格式及历史 BLE 接口。命令核心实现在 `main/ble/ble_protocol.c`、命令在 `main/ble/ble_commands.c`。当前固件关闭 BLE，浏览器访问 `GET /` 获取网页，并将完整命令帧作为二进制请求体 `POST /api/command`；响应为同一帧格式。每次 HTTP 请求处理一条完整命令帧。
 
-## GATT 与安全
+当前网页托管于设备本机，HTTP 不加密且无登录。不要在不可信网络使用，不要将设备端口映射到公网；Wi-Fi 密码和天气 Key 会以明文传输。
+
+## 历史 GATT 接口（当前固件未启用）
 
 | 特征 | UUID | 属性与用途 |
 | --- | --- | --- |
@@ -11,7 +13,7 @@
 | Notify TX | `7b4d0003-6a6c-4c61-9f20-65706463616c` | 普通 GATT 读取/订阅命令结果通知 |
 | Image RX | `7b4d0004-6a6c-4c61-9f20-65706463616c` | 普通 GATT 写入 `PHOTO_DATA` |
 
-固件使用开放的常规 GATT，不要求配对、绑定或链路加密；小程序连接后可直接发现特征、订阅 Notify 并写入 Control/Image。协议仍使用 CRC16、序号、长度和命令参数校验，但这些机制不提供机密性或身份认证。Wi-Fi 密码通过开放 BLE 明文传输并保存到设备 NVS；仅应在可信、近距离配网环境使用，不能把 CRC 当作安全保护。每条请求得到同序号响应；响应通知若超过对端 ATT MTU，会拆成连续字节片段，小程序应拼接字节流后按帧头、长度和 CRC 解帧。ATT 单次值长度为 `协商 MTU - 3`。如果没有启用 Notify 订阅，写入虽可能成功，结果通知不会到达。
+下表为旧 Android/BLE 客户端使用的 GATT UUID，当前 HTTP 固件不创建这些服务。历史 GATT 曾为开放访问；CRC 只用于完整性检查，不提供保密或身份认证。
 
 ## 帧格式
 
@@ -33,13 +35,15 @@
 
 ## 命令
 
+下表保留历史命令定义。当前固件仍通过 HTTP 接受仍受支持的命令帧，但时钟/秒显示设置已删除：`SET_MODE` 仅接受日历 `0` 和相框 `1`；`SET_DISPLAY_EXPERIMENTS` 的 `fast_clock`、`clock_enabled`、`seconds` 任一非零时返回 `04`；`SET_CLOCK_PAGE_REFRESH` 一律返回 `04`。`GET_INFO` 只接受空 payload。
+
 所有响应数据在状态码之后。除特别注明，未列出的 Payload 长度必须为 0。
 
 | ID | 命令 | 请求 Payload | 成功响应数据 | 特征/效果 |
 | ---: | --- | --- | --- | --- |
-| `01` | `GET_INFO` | 空，或 `01` 请求时钟页能力及设置 | 见下文 | Control，读取运行状态和设置 |
+| `01` | `GET_INFO` | 空 | 见下文 | Control，读取运行状态和设置 |
 | `02` | `SET_ROTATION` | `u8`：0/1/2/3 对应 0/90/180/270° | 空 | Control，NVS 持久化并强制排队刷新 |
-| `03` | `SET_MODE` | `u8`：0 日历、1 相框、2 日历+时钟、3 时钟页 | 空 | Control，NVS 持久化并刷新。旧固件的 3 对应状态页 |
+| `03` | `SET_MODE` | `u8`：0 日历、1 相框 | 空 | Control，NVS 持久化并刷新；其他值返回 `01` |
 | `04` | `REFRESH` | 空 | 空 | Control，显式请求全屏刷新；全刷已在执行时由该轮合并处理 |
 | `05` | `NEXT_PHOTO` | 空 | `u8` 新槽位 | Control，槽位 0..3 环绕，持久化并刷新 |
 | `06` | `SET_TIMEZONE` | 1..63 字节 ASCII，例如 `Asia/Shanghai` 或 `UTC+8` | 空 | Control，持久化时区并刷新 |
@@ -54,8 +58,10 @@
 | `0F` | `WIFI_SCAN_START` | 空 | `u16 scan_id` | Control，启动 ESP32 的异步 Wi-Fi 扫描；已有活动扫描时返回其编号 |
 | `10` | `WIFI_SCAN_READ` | `u16 scan_id, u8 offset` | 见下文 | Control，读取扫描状态与一页结果 |
 | `12` | `SET_QWEATHER` | `u8 host_len, host[host_len], key[]`；也可为空 | 空 | Control，保存和风天气配置并请求更新，空值清除 |
-| `13` | `SET_DISPLAY_EXPERIMENTS` | `u8 color_gray, u8 fast_clock, u8 clock_enabled, u8 seconds`；各 0/1 | 空 | Control，持久化彩色灰阶、局部黑白快刷、时钟和秒显示设置 |
-| `14` | `SET_CLOCK_PAGE_REFRESH` | `u8 fast_clock_page`：0 关闭，1 开启 | 空 | Control，持久化时钟页的独立快刷开关，默认开启 |
+| `13` | `SET_DISPLAY_EXPERIMENTS` | 历史格式：4 个 `u8`，各 0/1 | 空 | 当前只支持 `color_gray`；其他字段非零时返回 `04` |
+| `14` | `SET_CLOCK_PAGE_REFRESH` | 历史格式：`u8 fast_clock_page` | 不支持 | 当前固件始终返回 `04` |
+| `15` | `GET_SCHEDULES` | 空 | `u32 photo_sec, u32 weather_sec, u32 idle_sleep_sec` | Control，读取三个可配置计划间隔 |
+| `16` | `SET_SCHEDULE` | `u8 kind, u32 seconds`；kind 0 相册、1 天气、2 空闲深睡 | `u32 seconds` | Control，独立持久化一项计划间隔；photo 可设 0 关闭，否则均为 60..86400 秒 |
 
 `SET_TIMEZONE` 支持 `Asia/Shanghai` 等内置别名、`UTC+8` 或 `UTC+08:00` 等固定偏移，以及 POSIX TZ 规则。`Asia/Shanghai` 和 `UTC+8` 在固件中均转换为东八区规则。未内置的 IANA 区域名返回 `01`。位置与计划校验失败也返回 `01`。配置保存成功后更新内存并将屏幕刷新请求放入串行队列。
 
@@ -77,9 +83,9 @@ ESP32 扫描附近可见的 2.4 GHz Wi-Fi，并按信号强度返回最多 20 �
 
 ### 天气设置
 
-Android App 按需获取手机当前位置，通过 `07 SET_LOCATION` 保存保留两位小数的 WGS‑84 经纬度。设备用和风天气 `/weather/v1/current/{lat}/{lon}` 查询该位置。
+旧 Android App 按需获取手机当前位置，通过 `07 SET_LOCATION` 保存保留两位小数的 WGS‑84 经纬度。当前网页通过同一命令配置位置。设备用和风天气 `/weather/v1/current/{lat}/{lon}` 查询该位置。
 
-`12 SET_QWEATHER` 的 Host 是和风天气控制台分配的 ASCII 域名（最多 96 字节，以 `.qweatherapi.com` 结尾）。其后为原始 API Key（1～64 字节 ASCII，允许字母、数字、连字符和下划线）。固件通过 `X-QW-Api-Key` 请求头认证，不会在 `GET_INFO` 回传凭据。当前 BLE 链路没有加密，请在可信的近距离环境中设置。设备联网并校时后可拉取数据，`09 WEATHER_REFRESH` 可主动请求更新。
+`12 SET_QWEATHER` 的 Host 是和风天气控制台分配的 ASCII 域名（最多 96 字节，以 `.qweatherapi.com` 结尾）。其后为原始 API Key（1～64 字节 ASCII，允许字母、数字、连字符和下划线）。固件通过 `X-QW-Api-Key` 请求头认证，不会在 `GET_INFO` 回传凭据。当前 HTTP 不加密，请只在可信网络设置；旧 BLE 链路已关闭。设备联网并校时后可拉取数据，`09 WEATHER_REFRESH` 可主动请求更新。
 
 ### `GET_INFO` 数据格式
 
@@ -88,9 +94,9 @@ Android App 按需获取手机当前位置，通过 `07 SET_LOCATION` 保存保�
 | 字段 | 类型/说明 |
 | --- | --- |
 | schema | `u8`，当前为 1 |
-| mode, rotation, photo_slot | 各 `u8`，枚举见命令 02/03/05 |
+| mode, rotation, photo_slot | 各 `u8`；mode 仅 0 日历/1 相框，rotation 与槽位枚举见命令 02/05 |
 | flags | `u8`：bit0 Wi-Fi 已连接、bit1 NTP 已同步、bit2 有有效天气、bit3 天气过期、bit4 已保存 Wi-Fi SSID、bit5 支持刷新状态、bit6 屏幕有正在执行或排队的刷新、bit7 上一次实际刷新失败 |
-| Wi-Fi TX、BLE TX | 各有符号 `i8`；Wi-Fi 单位 0.25 dBm，BLE 单位 dBm |
+| Wi-Fi TX、BLE TX | 各有符号 `i8`；Wi-Fi 单位 0.25 dBm，BLE TX 为历史字段（当前 BLE 已关闭） |
 | auto_refresh_sec | `u32`，自动刷新间隔，最小 900 秒 |
 | latitude_e7, longitude_e7 | 各 `i32` |
 | temperature_c10 | `i16`，摄氏度乘 10；没有有效天气时为 0 |
@@ -99,18 +105,11 @@ Android App 按需获取手机当前位置，通过 `07 SET_LOCATION` 保存保�
 | today_plan | `u8 byte_len` + UTF-8 字节；默认 `无` |
 | upload_active, upload_slot | 各 `u8`；无活动上传时 slot 为 `FF` |
 | upload_photo_id, upload_total_len, upload_next_offset | 各 `u32`；无活动上传时为 0 |
+| settings | `u8`；bit0 表示相册彩色灰阶启用 |
 
 TX 功率为配置/固件请求的有效等级报告，不是射频仪实测值。
 仅在 bit5 置位时解释 bit6 和 bit7。刷新命令成功表示已受理，客户端可查询 bit6，等其清零后查看 bit7。面板一次只执行一轮波形，等待中的请求合并为一次刷新。切换模式、照片或显示设置后，固件可取消已过时的全刷。取消期间 bit6 保持置位，bit7 保留上一次实际刷新结果。
-状态响应的 settings 字节中，bit0 为相册彩色灰阶，bit1 为日历局部黑白快刷，bit2 为日历时钟显示，bit3 为秒显示。新配置默认启用时钟与快刷，关闭彩色灰阶与秒显示。客户端可据此扩展字段判断设备是否提供这些设置。
-
-请求 payload 为单字节 `01` 时，settings 中 bit4 表示支持独立时钟页，bit5 表示时钟页快刷已开启。空请求保留旧版响应。旧固件对 `01` payload 返回 `01` 参数错误，客户端可回退为空请求。
-
-R27 profile 27 逐字节沿用实验仓库生成的 Mode0 黑向 6 scans、Mode1 白向 12 scans LUT。时钟局刷只处理发生变化的数字位：先将该数字位刷白，再按新画面重画其黑色笔画；未变化数字和红色等非黑白像素保持不变。历史完整画面日志的人为测量周期为 1 fps，局部窗口不承诺相同刷新率。局部残影和器件差异仍须实板目视验证。
-
-时钟文字单独显示为 `hh:mm` 或 `hh:mm ss`。秒显示需同时启用时钟和 R27 局部刷新，避免开启每秒一次的全屏更新。
-
-独立时钟页显示 `hh:mm`、日期和星期。快刷开启时每分钟仅更新发生变化的时分数字位，切换模式、旋转或跨日时执行全屏刷新。
+当前固件 `GET_INFO` 最后一个设置字节仅 bit0 表示相册彩色灰阶；历史时钟相关设置位和请求能力参数已删除，不应由客户端发送或依赖。
 
 彩色灰阶沿用 R39 的 16 个配方。App 在原生 1×1 像素上逐点选择配方并使用蛇形 Floyd–Steinberg 扩散误差。旧版 4×4 色点的实测混色响应对应原来的网格尺寸，1×1 预览以配方代表色近似。固件先执行原厂白底和原厂家族起态，再执行完整 60 次配方波形，包括空掩模。
 

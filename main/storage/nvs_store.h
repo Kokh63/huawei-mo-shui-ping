@@ -16,12 +16,21 @@ extern "C" {
 #define NVS_STORE_MIN_REFRESH_SEC (15u * 60u)
 #define NVS_STORE_DEFAULT_REFRESH_SEC (15u * 60u)
 #define NVS_STORE_DEFAULT_WIFI_TX_QDBM 28u
+#define NVS_STORE_MIN_SCHEDULE_SEC 60u
+#define NVS_STORE_MAX_SCHEDULE_SEC (24u * 60u * 60u)
+#define NVS_STORE_DEFAULT_PHOTO_INTERVAL_SEC (30u * 60u)
+#define NVS_STORE_DEFAULT_WEATHER_INTERVAL_SEC (30u * 60u)
+#define NVS_STORE_DEFAULT_IDLE_SLEEP_SEC (5u * 60u)
+
+typedef enum {
+    NVS_STORE_SCHEDULE_PHOTO = 0,
+    NVS_STORE_SCHEDULE_WEATHER = 1,
+    NVS_STORE_SCHEDULE_IDLE_SLEEP = 2,
+} nvs_store_schedule_t;
 
 typedef enum {
     NVS_STORE_MODE_CALENDAR = 0,
     NVS_STORE_MODE_PHOTO = 1,
-    NVS_STORE_MODE_CALENDAR_CLOCK = 2,
-    NVS_STORE_MODE_CLOCK = 3,
 } nvs_store_home_mode_t;
 
 typedef struct {
@@ -39,18 +48,10 @@ typedef struct {
     uint8_t wifi_tx_power_qdbm;
     uint8_t ble_tx_power_level;
     uint8_t experimental_color_gray;
-    uint8_t fast_calendar_clock;
-    uint8_t clock_enabled;
-    uint8_t clock_seconds;
-    uint8_t fast_clock_page;
+    uint32_t photo_interval_sec;
+    uint32_t weather_interval_sec;
+    uint32_t idle_sleep_sec;
 } nvs_store_config_t;
-
-/* The dedicated clock is always visible. Calendar clock has its own settings. */
-static inline bool nvs_store_shows_clock(const nvs_store_config_t *config)
-{
-    return config->home_mode == NVS_STORE_MODE_CLOCK ||
-           (config->home_mode == NVS_STORE_MODE_CALENDAR_CLOCK && config->clock_enabled);
-}
 
 void nvs_store_config_defaults(nvs_store_config_t *config);
 /* Returns false for malformed values; does not modify the input. */

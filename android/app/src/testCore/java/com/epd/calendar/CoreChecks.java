@@ -71,6 +71,20 @@ public final class CoreChecks {
         fails(IllegalArgumentException.class, () -> Protocol.qweatherCredentials("www.qweather.com", "key"));
         fails(IllegalArgumentException.class, () -> Protocol.qweatherCredentials(host + "/path", "key"));
         fails(IllegalArgumentException.class, () -> Protocol.qweatherCredentials(host, "abc\r\nkey:1"));
+        check(Arrays.equals(Protocol.schedule(0, 0), new byte[]{0, 0, 0, 0, 0}),
+                "disable photo auto-rotation");
+        check(Protocol.schedule(1, 1800)[0] == 1 &&
+                ByteBuffer.wrap(Protocol.schedule(1, 1800), 1, 4)
+                        .order(java.nio.ByteOrder.LITTLE_ENDIAN).getInt() == 1800,
+                "weather interval encoding");
+        fails(IllegalArgumentException.class, () -> Protocol.schedule(1, 0));
+        fails(IllegalArgumentException.class, () -> Protocol.schedule(2, 30));
+        fails(IllegalArgumentException.class, () -> Protocol.schedule(0, 86460));
+        byte[] schedulesData = Protocol.bytes(12).putInt(0).putInt(1800).putInt(300).array();
+        Protocol.Schedules schedules = Protocol.schedules(schedulesData);
+        check(schedules.photoSeconds() == 0 && schedules.weatherSeconds() == 1800
+                && schedules.idleSleepSeconds() == 300, "schedule response decoding");
+        fails(IOException.class, () -> Protocol.schedules(new byte[11]));
 
         byte[] zone = "Asia/Shanghai".getBytes(StandardCharsets.UTF_8);
         byte[] plan = "开会".getBytes(StandardCharsets.UTF_8);
@@ -79,16 +93,15 @@ public final class CoreChecks {
         payload.putInt(900).putInt(-12_345).putInt(23_456).putShort((short) -33).putLong(1_700_000_000);
         payload.put((byte) zone.length).put(zone).put((byte) plan.length).put(plan);
         payload.put((byte) 1).put((byte) 2).putInt(0x81828384).putInt(PhotoCodec.BYTE_COUNT).putInt(9876);
-        payload.put((byte) 0x0f);
+        payload.put((byte) 0x01);
         Protocol.Info details = Protocol.info(payload.array());
-        check(details.mode() == 2 && details.rotation() == 3 && details.slot() == 1
+        check(details.mode() == 0 && details.rotation() == 3 && details.slot() == 1
                 && details.wifiConnected() && details.wifiSaved() && details.weatherStale()
                 && details.refreshSeconds() == 900 && details.latitudeE7() == -12_345
                 && details.temperatureC10() == -33 && details.timezone().equals("Asia/Shanghai")
                 && details.plan().equals("开会") && details.uploadActive() && details.uploadSlot() == 2
                 && details.uploadId() == 0x81828384 && details.uploadOffset() == 9876
-                && details.experimentalColorGray() && details.fastCalendarClock()
-                && details.clockEnabled() && details.clockSeconds(), "GET_INFO settings extension");
+                && details.experimentalColorGray(), "GET_INFO settings extension");
         check(!details.refreshStatusSupported() && !details.refreshBusy(), "legacy refresh flags");
         payload.put(4, (byte) 0x60);
         details = Protocol.info(payload.array());
@@ -102,26 +115,14 @@ public final class CoreChecks {
                 "legacy GET_INFO without settings extension");
         fails(IOException.class, () -> Protocol.info(Arrays.copyOf(payload.array(), payload.capacity() - 2)));
         int settings = payload.capacity() - 1;
-        check(!details.clockPageSupported(), "older firmware still labels mode 3 as status");
         payload.put(1, (byte) 3);
         payload.put(settings, (byte) 0x30);
         details = Protocol.info(payload.array());
-        check(details.mode() == 3 && details.clockPageSupported() && details.fastClockPage()
-                && !details.fastCalendarClock(), "clock page fast refresh is independent of calendar settings");
-        payload.put(settings, (byte) 0x12);
-        details = Protocol.info(payload.array());
-        check(details.clockPageSupported() && !details.fastClockPage() && details.fastCalendarClock(),
-                "clock page fast refresh can be disabled separately");
-        payload.put(settings, (byte) 0x20);
-        fails(IOException.class, () -> Protocol.info(payload.array()));
-        check(Arrays.equals(Protocol.displayExperiments(true, true, true, true),
-                new byte[]{1, 1, 1, 1}), "display experiment flags");
-        check(Arrays.equals(Protocol.displayExperiments(false, true, true, false),
-                new byte[]{0, 1, 1, 0}), "clock default uses partial refresh without seconds");
-        fails(IllegalArgumentException.class, () -> Protocol.displayExperiments(false, false, false, true));
-        fails(IllegalArgumentException.class, () -> Protocol.displayExperiments(false, false, true, true));
-        check(Arrays.equals(Protocol.displayExperiments(false, false, true, false),
-                new byte[]{0, 0, 1, 0}), "experimental features default off");
+        check(details.mode() == 0, "legacy clock modes normalize to calendar");
+        check(Arrays.equals(Protocol.displayExperiments(true),
+                new byte[]{1, 0, 0, 0}), "color-gray setting keeps clock flags disabled");
+        check(Arrays.equals(Protocol.displayExperiments(false),
+                new byte[]{0, 0, 0, 0}), "clock-related display settings are removed");
     }
 
     private static void wifiScan() throws IOException {
